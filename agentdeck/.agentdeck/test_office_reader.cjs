@@ -2216,7 +2216,7 @@ test('DeckOffice plugin changeCardStatus updates card, SQLite, selfWriteGuard, a
     '# Sample',
   ].join('\n'), 'utf8');
 
-  const relCard = '项目/AgentDeck/ad-dk.88_CloseTest.md';
+  const relCard = '项目/AgentDeck/ad-at.88_CloseTest.md';
   const absCard = path.join(f.root, relCard);
   fs.mkdirSync(path.dirname(absCard), { recursive: true });
   const initialCard = [
@@ -2225,7 +2225,7 @@ test('DeckOffice plugin changeCardStatus updates card, SQLite, selfWriteGuard, a
     '  - ad-card',
     'source: python',
     'task_id: task-close-88',
-    'code: ad-dk.88',
+    'code: ad-at.88',
     'title: 结案联动测试',
     'project: AgentDeck',
     'status: "completed"',
@@ -2233,7 +2233,7 @@ test('DeckOffice plugin changeCardStatus updates card, SQLite, selfWriteGuard, a
     `workspace: ${workspace.replaceAll('\\', '/')}`,
     'updated_at: "2026-12-15 12:00:00"',
     '---',
-    '<div class="ad-header"><span class="ad-code">ad-dk.88</span><span class="ad-title">结案联动测试</span></div>',
+    '<div class="ad-header"><span class="ad-code">ad-at.88</span><span class="ad-title">结案联动测试</span></div>',
     '',
     '<!-- ad:meta -->',
     '<div class="ad-meta" data-focus="next" data-status="completed"><span title=""><b>项目</b> AgentDeck</span><span title=""><b>状态</b> 待验收</span><span title=""><b>更新</b> 12-15 12:00</span></div>',
@@ -2345,4 +2345,3 @@ test('DeckOffice plugin changeCardStatus updates card, SQLite, selfWriteGuard, a
   assert.equal(row.status, 'closed');
   assert.ok(notices.some(([msg]) => String(msg).includes('Sample Architecture')));
 });
-

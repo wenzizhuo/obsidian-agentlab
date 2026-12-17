@@ -271,4 +271,3 @@ if __name__ == "__main__":
     result=audit(args.root,args.history,args.state_dir,project=args.project,task=args.task,kind=args.kind)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(int(bool(result["review"])))
-

@@ -1421,7 +1421,7 @@ export function registerRemoteReadOnlyTools(
         "Read a project_hub or sub_hub coordinator card together with its direct children and aggregated status summary in a single call.",
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
-        ref: z.string().trim().min(1).describe("Coordinator card code (e.g. ad-dk.16.8), task_id, relative card path, or project name."),
+        ref: z.string().trim().min(1).describe("Coordinator card code (e.g. ad-at.1), task_id, relative card path, or project name."),
         include_archived: z.boolean().optional().describe("Include closed, cancelled, or archived children (default: false)."),
         max_children: z.number().int().min(1).max(200).optional().describe("Maximum child cards to return (1..200, default: 50)."),
       },

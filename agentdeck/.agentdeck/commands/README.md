@@ -25,9 +25,9 @@
 以下更早的入口先规范化为现行 `ad-cmd-*`，再读取对应定义文件；兼容不增加执行授权：
 
 - `beads-cmd` / `beads_cmd` → `ad-cmd`
-- `beads-cmd-gpu` / `beads_cmd_gpu` / `beads-dq-gpu` / `beads-dq-cmd-gpu1` / `beads-gpu1` → `ad-cmd-gpu`
+- `beads-cmd-gpu` / `beads_cmd_gpu` / `beads-gpu1` → `ad-cmd-gpu`
 - `beads-cmd-tree` / `beads_cmd_tree` → `ad-cmd-tree`
-- `beads-cmd-arc` / `beads_cmd_arc` / `beads-dq-arc` / `beads-dq-cmd-arc` / `beads-arc` → `ad-cmd-arc`
+- `beads-cmd-arc` / `beads_cmd_arc` / `beads-arc` → `ad-cmd-arc`
 - `beads-cmd-stash` / `beads_cmd_stash` → `ad-cmd-stash`
 
 ## 配置与脱敏

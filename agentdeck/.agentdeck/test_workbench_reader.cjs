@@ -744,7 +744,7 @@ test('directory preserves distinct review and decision reasons even before the r
 
 test('directory reserves hidden child width and keeps full copy and distinct tails', () => {
   const root = createDirectoryDom().createElement('div');
-  const children = ['1','12','13'].map(n => ({ code:'ad-course.1.3.' + n, group:'attention', reason:'decision' }));
+  const children = ['1','12','13'].map(n => ({ code:'ad-atlas1.1.3.' + n, group:'attention', reason:'decision' }));
   renderDirectory(root, [{code:'ad-x', coordinator:true, group:'active', children}]);
   assert.equal(root.style['--ad-dir-columns'], '16');
   root.find(el => el.matchesClass('ad-directory-toggle')).click();
@@ -897,4 +897,3 @@ test('workbench renders interactive quick-close and status select controls when 
   assert.deepEqual(navigated, [], 'status select change must not trigger row navigation');
   board.onunload();
 });
-

@@ -32,7 +32,7 @@ function sampleTaskCard({ status = 'completed', handoffPending = false, crlf = f
     '  - ad-card',
     'source: python',
     'task_id: task-123',
-    'code: ad-dk.9',
+    'code: ad-at.9',
     'title: 测试任务卡',
     'project: AgentDeck',
     `status: "${status}"`,
@@ -42,7 +42,7 @@ function sampleTaskCard({ status = 'completed', handoffPending = false, crlf = f
     'workspace: D:/Example/Repo',
     'updated_at: "2026-12-15 10:00:00"',
     '---',
-    '<div class="ad-header"><span class="ad-code">ad-dk.9</span><span class="ad-title">测试任务卡</span></div>',
+    '<div class="ad-header"><span class="ad-code">ad-at.9</span><span class="ad-title">测试任务卡</span></div>',
     '',
     '<!-- ad:meta -->',
     `<div class="ad-meta" data-focus="next" data-status="${status}"><span title=""><b>项目</b> AgentDeck</span><span title=""><b>状态</b> 待验收</span><span title=""><b>更新</b> 12-15 10:00</span><span title="D:/Example/Repo"><b>工作区</b> Repo</span></div>`,
@@ -56,7 +56,7 @@ function sampleTaskCard({ status = 'completed', handoffPending = false, crlf = f
     '',
     '<!-- ad:context -->',
     '> [!ad-context]- 滚动上下文快照（点击展开）',
-    `> - **任务句柄**：\`ad-dk.9\` · \`task-123\` · 状态 \`${status}\``,
+    `> - **任务句柄**：\`ad-at.9\` · \`task-123\` · 状态 \`${status}\``,
     '> - **执行上下文**：端 `codex` · 工作区 `D:/Example/Repo`',
     '<!-- /ad:context -->',
     '',
@@ -96,14 +96,14 @@ function sampleSubHubCard({ status = 'active', emptyNotes = true } = {}) {
     '  - ad-project-hub',
     'ad_type: sub_hub',
     'task_id: hub-456',
-    'code: ad-dk.16.8',
+    'code: ad-at.1.2',
     'title: 统筹卡',
     'project: AgentDeck',
     `status: "${status}"`,
     'updated_at: 2026-12-15T02:00:00.000Z',
     '---',
     '<!-- ad:hub-header -->',
-    '<div class="ad-header"><span class="ad-code">ad-dk.16.8</span> <span class="ad-title">统筹卡</span></div>',
+    '<div class="ad-header"><span class="ad-code">ad-at.1.2</span> <span class="ad-title">统筹卡</span></div>',
     '<!-- /ad:hub-header -->',
     '',
     '<!-- ad:hub-notes -->',
@@ -170,7 +170,7 @@ test('execution card transitions: completed->closed, reopen, deferred, cancelled
   assert.match(closedRes.markdown, /data-status="closed"/);
   assert.match(closedRes.markdown, /<b>状态<\/b> 已结案/);
   assert.match(closedRes.markdown, /<b>更新<\/b> 12-16 17:05/);
-  assert.match(closedRes.markdown, /- \*\*任务句柄\*\*：`ad-dk\.9` · `task-123` · 状态 `closed`/);
+  assert.match(closedRes.markdown, /- \*\*任务句柄\*\*：`ad-at\.9` · `task-123` · 状态 `closed`/);
   assert.match(closedRes.markdown, /> - Lifecycle completed\/pending → closed\/passed \(human: 验收通过\) · 2026-12-16 17:05:09/);
   assert.match(closedRes.markdown, /- 人工状态变更：`completed` → `closed`（待验收 → 已结案）；原因：验收通过/);
   assert.match(closedRes.markdown, /> \[!ad-model\] model\r?\n> `人工`\r?\n\r?\n---\r?\n\r?\n## 2026-12-15 10:00:00/);
@@ -188,7 +188,7 @@ test('execution card transitions: completed->closed, reopen, deferred, cancelled
   assert.equal(reopenRes.oldStatus, 'closed');
   assert.equal(reopenRes.newStatus, 'open');
   assert.match(reopenRes.markdown, /^review_status: "pending"/m);
-  assert.match(reopenRes.markdown, /- \*\*任务句柄\*\*：`ad-dk\.9` · `task-123` · 状态 `open`/);
+  assert.match(reopenRes.markdown, /- \*\*任务句柄\*\*：`ad-at\.9` · `task-123` · 状态 `open`/);
   assert.match(reopenRes.markdown, /> - Lifecycle closed\/passed → open\/pending \(human\) · 2026-12-16 17:05:09/);
   assert.match(reopenRes.markdown, /- Manual status change: `closed` → `open` \(Closed → Open\)/);
   assert.match(reopenRes.markdown, /> `Human`/);
@@ -352,7 +352,7 @@ test('findStaleContextChunks & transitionCardFile detect stale chunks via covers
     '# UI',
   ].join('\n'), 'utf8');
 
-  const relCard = '项目/AgentDeck/ad-dk.9_Test.md';
+  const relCard = '项目/AgentDeck/ad-at.9_Test.md';
   const cardAbs = path.join(vault, relCard);
   fs.mkdirSync(path.dirname(cardAbs), { recursive: true });
   const cardText = sampleTaskCard({ status: 'completed' }).replace(/workspace: .*$/m, `workspace: ${workspace.replaceAll('\\', '/')}`);

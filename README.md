@@ -2,7 +2,7 @@
 
 [English](README.md) · [简体中文](README_zh.md)
 
-**AgentLab** (renamed from **AgentDeck**) is a mono-repository for a multi-client AI agent collaboration, task tracking, and Obsidian workflow suite. It brings together a frozen, production-ready v1 and the workspace for its lightweight successor.
+**AgentLab** (renamed from **AgentDeck**) is a mono-repository for a multi-client AI agent collaboration, task tracking, and Obsidian workflow suite. It brings together a frozen, feature-complete v1 and the workspace for its lightweight successor.
 
 ## Repository layout
 

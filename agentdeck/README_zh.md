@@ -14,7 +14,7 @@
 
 ## 试用第一张卡
 
-下载并完整解压仓库，保留隐藏目录。在根目录打开终端。准备 Node.js 24 或更新版本（含 npm）、Python 3.10 或更新版本。首次安装需要访问 npm。Windows PowerShell 若拦截 npm 脚本，使用 `npm.cmd`。
+下载并完整解压仓库，保留隐藏目录。在 `agentdeck/` 目录中打开终端。准备 Node.js 24 或更新版本（含 npm）、Python 3.10 或更新版本。首次安装需要访问 npm。Windows PowerShell 若拦截 npm 脚本，使用 `npm.cmd`。
 
 以下示例明确把新卡放入 Atlas，确认这项分组才用 --user-approved。系统自动编号。
 

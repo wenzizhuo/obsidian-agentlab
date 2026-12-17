@@ -1,6 +1,6 @@
 # `ad-cmd-arc` — 实验精简归档与双端目录同步
 
-用途：按需对用户明确指定的实验启动精简归档。聊天入口 `ad-cmd-arc` / `ad_cmd_arc`（兼容 `beads-cmd-arc` / `beads_cmd_arc` / `beads-dq-arc` / `beads-arc`）。
+用途：按需对用户明确指定的实验启动精简归档。聊天入口 `ad-cmd-arc` / `ad_cmd_arc`（兼容 `beads-cmd-arc` / `beads_cmd_arc` / `beads-arc`）。
 
 ## 调用示例
 

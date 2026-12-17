@@ -14,7 +14,7 @@ Use it for work that spans days, handoffs and reviews. For a one-off question, s
 
 ## Try one card
 
-Download and unpack the complete repository including hidden folders. Open a terminal at its root. Use Node.js 24+ with npm and Python 3.10+. The first install needs npm registry access. In Windows PowerShell use `npm.cmd` if script execution is restricted.
+Download and unpack the complete repository including hidden folders. Open a terminal in the `agentdeck/` directory. Use Node.js 24+ with npm and Python 3.10+. The first install needs npm registry access. In Windows PowerShell use `npm.cmd` if script execution is restricted.
 
 Use --user-approved only when you agree to file the new card under Atlas. The number is assigned automatically.
 
