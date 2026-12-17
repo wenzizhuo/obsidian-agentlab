@@ -2,6 +2,12 @@
 
 [English](README.md) · [简体中文](README_zh.md)
 
+> **Final frozen snapshot (v1).** AgentDeck v1 is feature-complete and usable, but receives no further feature development. See the [AgentLab repository overview](../README.md) and [AgentDesk v2](../agentdesk/README.md) for the successor.
+>
+> Run the commands below from the `agentdeck/` directory (`cd agentdeck` after cloning the AgentLab repository).
+>
+> **Verification boundary:** Windows isolated installation and regression suites have been tested. macOS, Linux, and production remote deployments are untested.
+
 Give your next coding assistant a task code and it can pick up the goal, progress and next step. AgentDeck keeps that record in local Markdown cards you can read yourself or share across coding sessions.
 
 Use it for work that spans days, handoffs and reviews. For a one-off question, stay in your chat.

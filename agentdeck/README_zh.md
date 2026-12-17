@@ -2,6 +2,12 @@
 
 [English](README.md) · [简体中文](README_zh.md)
 
+> **v1 最终冻结快照。** AgentDeck v1 功能完整且可正常使用，但不再进行功能开发。后续版本见 [AgentLab 仓库总览](../README_zh.md) 与 [AgentDesk v2](../agentdesk/README.md)。
+>
+> 克隆 AgentLab 仓库后，请先进入 `agentdeck/` 目录（`cd agentdeck`），再运行本页命令。
+>
+> **验证边界：** 已在 Windows 上完成隔离安装与回归测试；macOS、Linux 以及生产环境远程部署尚未测试。
+
 换个会话继续工作时，把任务编号交给助手，它就能读到目标、进展和下一步。AgentDeck 将这些信息保存在本地 Markdown 任务卡里。你可以自己查看记录，也可以让多个编程助手共用同一个任务库。
 
 适合跨天开发、交接和复核。一次性提问可以直接在聊天里完成。
