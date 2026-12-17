@@ -1,3 +1,4 @@
+import { checkLocalPath, clientFiles, installation } from "./installation.js";
 import { deckLabels, resolveInboxFolder, type DeckLang } from "./i18n.js";
 import { ensureGraphConfig } from "./graph.js";
 import { refreshWorkbench, renderWorkbenchNote } from "./workbench.js";
@@ -144,18 +145,21 @@ function approveCodexTools(codexHome: string): "added" | "present" | "missing" {
  * and Antigravity's allow rule. Every project on this computer uses them.
  */
 export function removeGlobalSettings(options: {
+  projectRoot: string;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   runCommand?: CommandRunner;
-} = {}): string[] {
+}): string[] {
+  const record = installation(options.projectRoot);
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? homedir();
   const lines: string[] = [];
 
   const codexHome = env.CODEX_HOME || join(homeDir, ".codex");
-  if (readCodexEntry(codexHome)) {
+  if (record.matches("codex", join(codexHome, "config.toml")) && readCodexEntry(codexHome)) {
     const codexCommand = loadAgentRegistry().agents.codex?.command ?? "codex";
     const result = (options.runCommand ?? runWithoutShell)(codexCommand, ["mcp", "remove", "agentdeck"], env);
+    if (result.status === 0) { delete record.files.codex; record.save(); }
     lines.push(
       result.status === 0
         ? "Codex: removed the global Deck Core MCP server."
@@ -164,19 +168,22 @@ export function removeGlobalSettings(options: {
   }
 
   const settingsPath = join(homeDir, ".gemini", "antigravity-cli", "settings.json");
-  if (existsSync(settingsPath)) {
+  if (record.matches("agy", settingsPath)) {
     try {
       const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
       const allow: unknown = settings.permissions?.allow;
       if (Array.isArray(allow) && allow.includes(ANTIGRAVITY_RULE)) {
         settings.permissions.allow = allow.filter((rule) => rule !== ANTIGRAVITY_RULE);
         writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+        delete record.files.agy;
+        record.save();
         lines.push(`Antigravity CLI: removed the global "${ANTIGRAVITY_RULE}" allow rule.`);
       }
     } catch (error) {
       lines.push(`Antigravity CLI: could not edit ${settingsPath} (${(error as Error).message}); remove "${ANTIGRAVITY_RULE}" yourself.`);
     }
   }
+  if (!lines.length || record.files.codex || record.files.agy) lines.push("Kept unverified or edited global settings. Check other projects before manual removal.");
   return lines;
 }
 
@@ -187,10 +194,10 @@ function gitProblem(projectRoot: string): string | undefined {
   const inside = git("rev-parse", "--is-inside-work-tree");
   if (inside.error) return "Git is not installed or not on PATH. Install Git; delegated tasks run on Git branches.";
   if (inside.status !== 0) {
-    return 'This folder is not a Git repository, so agents cannot delegate yet. Run: git init, git add -A, git commit -m "initial commit".';
+    return 'This folder is not a Git repository. Local cards work. For Git-based delegation use a separate workspace with a reviewed commit.';
   }
   if (git("rev-parse", "--verify", "HEAD").status !== 0) {
-    return 'This repository has no commits yet, so delegated tasks have nothing to branch from. Run: git add -A, git commit -m "initial commit".';
+    return 'For branch-based delegation, first review and commit only the intended source files.';
   }
   return undefined;
 }
@@ -206,6 +213,7 @@ export interface SetupOptions {
    * entry, Antigravity's allow rule). On by default; false only reports them.
    */
   global?: boolean;
+  client?: "local" | "claude" | "antigravity" | "codex";
   runCommand?: CommandRunner;
   /** Where global agent settings live; tests point this at a scratch folder. */
   homeDir?: string;
@@ -246,6 +254,7 @@ function scaffoldVault(stateDir: string, vault: string, lang: DeckLang): void {
   writeMissing(join(vault, labels.dashboard), renderWorkbenchNote(labels));
   const starterBase = [
     "filters:", "  and:", '    - file.ext == "md"', '    - file.hasProperty("task_id")',
+    '    - note.ad_type != "project_hub" && note.ad_type != "sub_hub"',
     "properties:", ...Object.entries({ "file.name": labels.bases.name, status: labels.bases.status,
       project: labels.bases.project, updated_at: labels.bases.updated }).flatMap(([key, value]) => [
       "  " + key + ":", "    displayName: " + JSON.stringify(value),
@@ -290,16 +299,24 @@ export function setupProject(options: SetupOptions): SetupReport {
   const env = options.env ?? process.env;
   const runCommand = options.runCommand ?? runWithoutShell;
   const homeDir = options.homeDir ?? homedir();
-  const applyGlobal = options.global ?? true;
+  const applyGlobal = options.global ?? !options.client;
   const done: string[] = [];
   const skipped: string[] = [];
   const todo: string[] = [];
 
-  const problem = gitProblem(targetWorkspace);
+  for (const file of ["AGENTS.md", "CLAUDE.md", ".gitignore"]) checkLocalPath(targetWorkspace, file);
+  const record = installation(targetWorkspace);
+  checkLocalPath(projectRoot, ".gitignore");
+  const problem = options.client === "local" ? undefined : gitProblem(targetWorkspace);
   if (problem) todo.push(problem);
 
   const stateDir = options.stateDir ?? env.AGENTDECK_STATE_DIR ?? join(projectRoot, ".agentdeck", "state");
   const vault = env.AGENTDECK_OBSIDIAN_DIR ?? projectRoot;
+  if (options.lang) {
+    for (const name of [".obsidian/graph.json", ".obsidian/snippets/agentdeck-visual.css",
+      deckLabels[options.lang].base, deckLabels[options.lang].dashboard]) checkLocalPath(vault, name);
+    checkLocalPath(stateDir, "deck.config.json");
+  }
   const dashboardExists = options.lang && existsSync(join(vault, deckLabels[options.lang].dashboard));
   if (options.lang) scaffoldVault(stateDir, vault, options.lang);
   const context = initializeContext(projectRoot, stateDir);
@@ -337,10 +354,14 @@ export function setupProject(options: SetupOptions): SetupReport {
     );
   }
 
+  if (options.client === "local") {
+    return { detected: [], lines: [options.lang === "zh" ? "本地工作台已初始化。未改客户端设置。" : "Local vault initialized. Client settings unchanged."] };
+  }
   const launcher = agentDeckLauncher(targetWorkspace);
   const registry = loadAgentRegistry(undefined, projectRoot, stateDir);
   const detected: string[] = [];
   const found = (agent: string): boolean => {
+    if (options.client && options.client !== agent) return false;
     const command = registry.agents[agent]?.command;
     const present = Boolean(command && findOnPath(command, env));
     if (present) detected.push(agent);
@@ -348,22 +369,31 @@ export function setupProject(options: SetupOptions): SetupReport {
     return present;
   };
 
+  const connect = (names: string[], install: () => void) => {
+    record.prepare(names);
+    install();
+    for (const name of names) record.remember(name, join(targetWorkspace, name));
+  };
   if (found("claude")) {
-    installClaudeMcpConfig(targetWorkspace, launcher, splitEnv);
-    approveClaudeMcpServer(targetWorkspace);
-    installClaudeClaimHook(targetWorkspace);
+    connect(clientFiles.filter(f => !f.startsWith(".agents/")), () => {
+      installClaudeMcpConfig(targetWorkspace, launcher, splitEnv);
+      approveClaudeMcpServer(targetWorkspace);
+      installClaudeClaimHook(targetWorkspace);
+    });
     done.push("Claude Code: MCP server in .mcp.json (pre-approved for you) and edit guard in .claude/settings.json.");
   }
 
   if (found("antigravity")) {
-    installAntigravityIntegration(targetWorkspace, launcher, splitEnv);
+    connect(clientFiles.filter(f => f.startsWith(".agents/") || f.endsWith(".mjs")),
+      () => installAntigravityIntegration(targetWorkspace, launcher, splitEnv));
     done.push("Antigravity CLI: MCP server and edit guard in .agents/mcp_config.json and .agents/hooks.json.");
     const manual = `Antigravity CLI: add "${ANTIGRAVITY_RULE}" to permissions.allow in ~/.gemini/antigravity-cli/settings.json (its permission rules are global-only)`;
     try {
       const rule = allowAntigravityMcp(homeDir, applyGlobal);
+      if (rule === "added") record.remember("agy", join(homeDir, ".gemini", "antigravity-cli", "settings.json"));
       if (rule === "added") done.push(`Antigravity CLI: allowed Deck Core tools globally ("${ANTIGRAVITY_RULE}").`);
       else if (rule === "present") done.push("Antigravity CLI: Deck Core tools already allowed globally.");
-      else todo.push(`${manual}, or run init without --no-global.`);
+      else todo.push(`${manual}, or run init --global only if you want shared permissions.`);
     } catch (error) {
       todo.push(`${manual}; Deck Core could not edit it (${(error as Error).message}).`);
     }
@@ -390,37 +420,46 @@ export function setupProject(options: SetupOptions): SetupReport {
     let registered = Boolean(entry?.runs(launcher.binPath));
     if (registered) {
       done.push("Codex: global Deck Core MCP server already connected.");
-    } else if (applyGlobal) {
+    } else if (entry) {
+      throw Error("Existing Codex agentdeck registration points elsewhere. Kept config.toml. Review with codex mcp get agentdeck.");
+    } else if (applyGlobal || options.client === "codex") {
       const result = runCommand(codexCommand, args, env);
-      registered = result.status === 0;
+      registered = result.status === 0 && !!readCodexEntry(codexHome)?.runs(launcher.binPath);
+      if (!registered && options.client) throw Error("Codex registration not verified. Check codex mcp get agentdeck, then retry.");
       if (registered) done.push(`Codex: connected the global Deck Core MCP server (${shown}).`);
       else todo.push(`Codex: \`${shown}\` failed (${result.output || `exit ${result.status}`}); run it yourself.`);
     } else {
-      todo.push(`Codex uses a global MCP entry. Run it yourself, or run init without --no-global:\n    ${shown}`);
+      todo.push(`Codex uses a global MCP entry. Run it yourself, or run init --global only if you want shared permissions:\n    ${shown}`);
     }
     // Re-read after `codex mcp add`, which drops the approval line.
     const approval = !registered
       ? "missing"
-      : applyGlobal
+      : applyGlobal && (!entry || record.matches("codex", join(codexHome, "config.toml")))
         ? approveCodexTools(codexHome)
         : readCodexEntry(codexHome)?.approved
           ? "present"
           : "missing";
+    if (registered && (!entry || approval === "added")) record.remember("codex", join(codexHome, "config.toml"));
     if (approval === "added") done.push("Codex: headless workers may call Deck Core tools without a prompt.");
-    else if (approval === "missing") todo.push(`${approveStep}.`);
+    else if (approval === "missing" && !options.client) todo.push(`${approveStep}.`);
   }
 
+  if (options.client && !detected.length) throw Error(options.client + " not found on PATH. Local vault initialized. Install the CLI and retry.");
   if (detected.length === 0) {
     todo.push("No agent CLI (claude, codex, agy) was found on PATH. Install one and run init again.");
   }
+  if (options.client) return { detected, lines: [
+    options.lang === "zh" ? "已写入或核对配置，请重启客户端验证 MCP。" : "Settings checked. Restart the client to verify MCP.",
+    ...done.filter(s => /^(Claude Code|Codex|Antigravity)/.test(s)), ...todo
+  ] };
   const sharing: string[] = [];
   if (!launcher.portable) {
     sharing.push(
-      `The agent configs use this computer's Deck Core (absolute path ${launcher.binPath}), which is fine on your own. For teammates, run npm install --save-dev agentdeck and init again.`,
+      `The agent configs use this computer's Deck Core (absolute path ${launcher.binPath}), which is fine on your own. Have each teammate set up their own launcher.`,
     );
   }
   sharing.push(
-    `Commit .agentdeck/state/context/, ${checksPath}, AGENTS.md, CLAUDE.md, and the generated agent configs so every clone and delegated worktree sees them.`,
+    "Review context, checks and client settings for private data before sharing.",
   );
 
   // Rebuild once more in case an existing chunk covers a file written above.

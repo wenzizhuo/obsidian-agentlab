@@ -11,23 +11,23 @@ let detailId = 0;
 const COPY = {
   zh: {
     title: '遥测', open: '打开遥测', projects: '全部项目', window: '时间范围', models: '模型分布',
-    calls: '调用', volume: '调用量', first: '首通', shortFirst: '首通', cache: '缓存', complete: '完成率', callsSuffix: ' 次',
+    calls: '调用', volume: '调用量', first: '首通得分', shortFirst: '得分', cache: '缓存占比', complete: '完成率', callsSuffix: ' 次',
     expand: (n) => '展开其余 ' + n + ' 项', collapse: '收起其余模型',
-    empty: '此范围内没有遥测数据', unknown: '未知模型', chart: '每日调用量与首通率，使用方向键查看日期',
+    empty: '此范围内没有遥测数据', unknown: '未知模型', chart: '每日调用量与首通得分，使用方向键查看日期',
     input: '输入', output: '输出',
   },
   en: {
     title: 'Telemetry', open: 'Open telemetry', projects: 'All projects', window: 'Time range', models: 'Model mix',
-    calls: 'Calls', volume: 'Calls', first: 'First pass', shortFirst: 'Pass', cache: 'Cache', complete: 'Completion', callsSuffix: '',
+    calls: 'Calls', volume: 'Calls', first: 'First-pass score', shortFirst: 'Pass', cache: 'Cache', complete: 'Completion', callsSuffix: '',
     expand: (n) => 'Show ' + n + ' more', collapse: 'Show fewer models',
-    empty: 'No telemetry in this range', unknown: 'Unknown model', chart: 'Daily calls and first-pass rate. Use arrow keys to explore days.',
+    empty: 'No telemetry in this range', unknown: 'Unknown model', chart: 'Daily calls and first-pass score. Use arrow keys to explore days.',
     input: 'Input', output: 'Output',
   },
 };
 
 const rate = (numerator, denominator) => denominator > 0 ? Math.round(numerator / denominator * 100) : null;
 const percent = (value) => value === null ? '—' : value + '%';
-const metrics = () => ({ calls: 0, completed: 0, first: 0, observed: 0, input: 0, cached: 0, output: 0, outputs: 0 });
+const metrics = () => ({ calls: 0, completed: 0, first: 0, observed: 0, input: 0, cacheInput: 0, cacheSamples: 0, cached: 0, output: 0, outputs: 0 });
 const dayKey = (ms) => new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
 
 function addRun(total, run) {
@@ -37,7 +37,11 @@ function addRun(total, run) {
   total.observed += run.firstPassDenominator ?? Number(typeof run.firstPassScore === 'number' || typeof run.firstPass === 'boolean');
   if (run.inputTokens > 0) {
     total.input += run.inputTokens;
-    total.cached += run.cachedTokens || 0;
+    if (Number.isFinite(run.cachedTokens) && run.cachedTokens >= 0 && run.cachedTokens <= run.inputTokens) {
+      total.cacheInput += run.inputTokens;
+      total.cached += run.cachedTokens;
+      total.cacheSamples++;
+    }
   }
   if (Number.isFinite(run.outputTokens)) {
     total.output += run.outputTokens;
@@ -115,13 +119,17 @@ function renderTrend(parent, series, copy, lang) {
       return;
     }
     const fraction = row.observed ? ' (' + number.format(row.first) + '/' + row.observed + ')' : '';
-    const leading = row.day.slice(5) + ' · ' + copy.calls + ' ' + number.format(row.calls) + ' · ';
-    const trailing = ' ' + percent(rate(row.first, row.observed)) + fraction;
-    const text = leading + copy.first + trailing;
+    const calls = copy.calls + ' ' + number.format(row.calls) + ' · ';
+    const leading = row.day.slice(5) + ' · ' + calls;
+    const missing = !row.calls ? (lang === 'en' ? 'No calls' : '无调用') : (lang === 'en' ? 'Not scored' : '暂无评分');
+    const trailing = row.observed ? ' ' + percent(rate(row.first, row.observed)) : missing;
+    const text = row.observed ? leading + copy.first + trailing + fraction : row.day + ' · ' + (row.calls ? calls : '') + missing;
     const visible = element(readout, 'span', 'ad-tel-reading');
-    visible.append(leading);
-    element(visible, 'span', 'ad-tel-full-label', copy.first);
-    element(visible, 'span', 'ad-tel-short-label', copy.shortFirst);
+    visible.append(row.calls ? leading : row.day.slice(5) + ' · ');
+    if (row.observed) {
+      element(visible, 'span', 'ad-tel-full-label', copy.first);
+      element(visible, 'span', 'ad-tel-short-label', copy.shortFirst);
+    }
     visible.append(trailing);
     readout.title = text;
     if (announce) announcement.textContent = text;
@@ -146,7 +154,7 @@ function renderTrend(parent, series, copy, lang) {
     svg.replaceChildren();
     svg.setAttribute('width', width);
     svg.setAttribute('height', height);
-    const top = 11, bottom = height - 23, right = Math.max(60, width - 29);
+    const top = 11, bottom = height - 23, right = Math.max(60, width - 35);
     const highest = Math.max(1, ...series.map((row) => row.calls));
     const magnitude = 10 ** Math.floor(Math.log10(highest));
     const maxCalls = Math.ceil(highest / magnitude) * magnitude;
@@ -157,9 +165,9 @@ function renderTrend(parent, series, copy, lang) {
       const y = bottom - (bottom - top) * share;
       svgElement(svg, 'line', { x1: xStart, x2: right, y1: y, y2: y, class: 'ad-tel-grid' });
       if (share !== 0.5) {
-        svgElement(svg, 'text', { x: xStart - 4, y: y + 3, 'text-anchor': 'end' })
+        svgElement(svg, 'text', { class: 'ad-tel-volume-axis', x: xStart - 4, y: y + 3, 'text-anchor': 'end' })
           .textContent = callLabel.format(maxCalls * share);
-        svgElement(svg, 'text', { x: right + 3, y: y + 3 })
+        svgElement(svg, 'text', { class: 'ad-tel-score-axis', x: right + 3, y: y + 3 })
           .textContent = Math.round(share * 100) + '%';
       }
     }
@@ -180,7 +188,7 @@ function renderTrend(parent, series, copy, lang) {
     if (line) {
       svgElement(svg, 'path', { class: 'ad-tel-rate-line', d: line.trim() });
       for (const point of points) {
-        if (point) svgElement(svg, 'circle', { class: 'ad-tel-rate-point', cx: point.x, cy: point.y, r: 1.4 });
+        if (point) svgElement(svg, 'circle', { class: 'ad-tel-rate-point', cx: point.x, cy: point.y, r: series.length <= 14 ? 2.5 : 1.7 });
       }
     }
     const interval = Math.ceil(45 / step);
@@ -307,8 +315,8 @@ function renderModels(root, parent, data, copy, lang, expanded, toggle) {
     bar.style.width = model.calls / data.totals.calls * 100 + '%';
     details.bind(row, name, [
       [copy.first, model.observed ? num.format(model.first) + '/' + model.observed : '—'],
-      [copy.complete, percent(rate(model.completed, model.calls))],
-      [copy.cache, percent(rate(model.cached, model.input))],
+      [copy.complete, percent(rate(model.completed, model.calls)) + ' (' + model.completed + '/' + model.calls + ')'],
+      [copy.cache, percent(rate(model.cached, model.cacheInput)) + (model.cacheSamples ? ' (' + model.cacheSamples + '/' + model.calls + ')' : '')],
       [copy.input + ' Token', model.input ? num.format(model.input) : '—'],
       [copy.output + ' Token', model.outputs ? num.format(model.output) : '—'],
     ]);
@@ -417,15 +425,32 @@ function createTelemetryView(ItemView, Menu) {
       }
       const { totals } = data;
       const kpis = element(root, 'dl', 'ad-tel-kpis');
-      for (const [label, value] of [
-        [copy.calls, new Intl.NumberFormat(lang).format(totals.calls)],
-        [copy.first, percent(rate(totals.first, totals.observed))],
-        [copy.cache, percent(rate(totals.cached, totals.input))],
+      const coverage = percent(rate(totals.observed, totals.calls));
+      const scoreHint = !totals.calls ? (lang === 'en' ? 'No calls in this range' : '此范围内没有调用') : lang === 'en'
+        ? totals.observed + ' of ' + totals.calls + ' calls scored (' + coverage + '). Pass or closure earns 1 / attempts, failure or cancellation earns 0. Unscored calls excluded.'
+        : totals.calls + ' 次调用中有 ' + totals.observed + ' 条评分（' + coverage + '）。通过或结案得 1 ÷ 尝试次数，失败或取消得 0。未评分不计入均值。';
+      const en = lang === 'en';
+      const fmt = new Intl.NumberFormat(lang);
+      const cacheHint = (en ? 'Calls with cache data ' : '缓存记录 ') + totals.cacheSamples + '/' + totals.calls +
+        (totals.cacheInput ? ' · ' + (en ? 'Cached / input ' : '缓存 / 输入 ') + fmt.format(totals.cached) + ' / ' + fmt.format(totals.cacheInput) + ' Token' : '');
+      const completion = (en ? 'Completed ' : '完成 ') + totals.completed + '/' + totals.calls + ' · ' + percent(rate(totals.completed, totals.calls));
+      for (const [label, value, hint] of [
+        [copy.calls, fmt.format(totals.calls), totals.calls ? completion : copy.empty],
+        [copy.first, percent(rate(totals.first, totals.observed)), scoreHint],
+        [copy.cache, percent(rate(totals.cached, totals.cacheInput)), cacheHint],
       ]) {
         const item = element(kpis, 'div', '');
         element(item, 'dt', '', label);
         element(item, 'dd', '', value);
+        if (hint) {
+          item.tabIndex = 0;
+          item.dataset.adFocus = 'metric:' + label;
+          item.setAttribute('aria-label', label + ' ' + value + '. ' + hint);
+          element(item, 'span', 'ad-tel-hint', hint);
+        }
       }
+      if (totals.calls) element(root, 'div', 'ad-tel-coverage', completion + ' · ' +
+        (en ? 'Scored ' : '已评分 ') + totals.observed);
       const trend = element(root, 'section', 'ad-tel-trend');
       this.stopTrend = renderTrend(trend, data.series, copy, lang);
       const models = element(root, 'section', 'ad-tel-model-section');

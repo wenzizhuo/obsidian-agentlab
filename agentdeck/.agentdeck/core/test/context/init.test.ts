@@ -41,7 +41,7 @@ async function agentPath(projectRoot: string): Promise<NodeJS.ProcessEnv> {
 async function runInit(projectRoot: string): Promise<string> {
   const env = await agentPath(projectRoot);
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...tsxArgs, cliPath, "init"], {
+    const child = spawn(process.execPath, [...tsxArgs, cliPath, "init", "--no-global"], {
       cwd: projectRoot,
       env,
       shell: false,

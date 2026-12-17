@@ -1,6 +1,6 @@
 import "../fixtures/isolate-env.js";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,10 +44,14 @@ test("uninstall removes only what init added, and --global undoes the shared set
     const calls: string[][] = [];
     const runCommand: CommandRunner = (command, args) => {
       calls.push([command, ...args]);
+      if (args[1] === "add") {
+        const bin = args.at(-2)!;
+        writeFileSync(join(homeDir, ".codex", "config.toml"), "[mcp_servers.agentdeck]\nargs = [" + JSON.stringify(bin) + ', "mcp"]\n');
+      }
       return { status: 0, output: "" };
     };
     await mkdir(join(homeDir, ".codex"), { recursive: true });
-    await writeFile(join(homeDir, ".codex", "config.toml"), '[mcp_servers.agentdeck]\ncommand = "node"\n');
+    await writeFile(join(homeDir, ".codex", "config.toml"), "# my config\n");
     setupProject({ projectRoot, env, homeDir, runCommand });
     assert(existsSync(join(projectRoot, ".agentdeck/state")));
 
@@ -58,8 +62,12 @@ test("uninstall removes only what init added, and --global undoes the shared set
     assert.deepEqual(readJson(join(projectRoot, ".claude", "settings.json")), { model: "opus" });
     assert.equal(readFileSync(join(projectRoot, "AGENTS.md"), "utf8"), "# My rules\n\nBe nice.\n");
     assert.equal(existsSync(join(projectRoot, "CLAUDE.md")), false, "CLAUDE.md held only Deck Core's block");
-    assert.equal(readFileSync(join(projectRoot, ".gitignore"), "utf8"), "dist/\n");
-    for (const gone of [".agentdeck/state", ".agents", ".claude/hooks", ".claude/settings.local.json"]) {
+    const ignores = readFileSync(join(projectRoot, ".gitignore"), "utf8");
+    assert.ok(ignores.startsWith("dist/\n"));
+    assert.ok(ignores.includes(".agentdeck/state/agentdeck.db"));
+    assert.ok(ignores.includes(".agentdeck/raw/"));
+    assert(existsSync(join(projectRoot, ".agentdeck/state/agentdeck.db")));
+    for (const gone of [".agents", ".claude/hooks", ".claude/settings.local.json"]) {
       assert.equal(existsSync(join(projectRoot, gone)), false, `${gone} should be removed`);
     }
 

@@ -2,13 +2,15 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { lifecycle } = require('../../../.agentdeck/lifecycle.cjs');
+const { cardKinds } = require('../../../.agentdeck/status-contract.json');
 const os = require('node:os');
 const { StringDecoder } = require('node:string_decoder');
 const { buildWorkbench } = require('./workbench.cjs');
 const telemetryShared = require(path.join(__dirname, '..', '..', '..', '.agentdeck', 'telemetry-shared.cjs'));
 
+const { readRange, readSnapshot, stat, stamp } = require('./sqlite-image.cjs');
 const TAIL = 64 * 1024;
-const MAX_IMAGE = 256 * 1024 * 1024;
 const RECENT = 6 * 3600 * 1000;
 const TELEMETRY_HISTORY = 30 * 24 * 3600 * 1000;
 const GEMINI_ACTIVE_MS = 120 * 1000;
@@ -25,6 +27,7 @@ const ROSTER = [
 const LABELS = {
   zh: {
     work: '工作中',
+    reviewing: '复审中',
     queued: '准备中',
     review: '待复核',
     needs: '需处理',
@@ -48,6 +51,7 @@ const LABELS = {
   },
   en: {
     work: 'Working',
+    reviewing: 'Reviewing',
     queued: 'Preparing',
     review: 'In review',
     needs: 'Needs attention',
@@ -73,16 +77,48 @@ const LABELS = {
 const labelsFor = lang => LABELS[lang] || LABELS.zh;
 const MODE = LABELS.zh;
 const ACTIVE = new Set(['running']);
+const DEFAULT_INTERACTIVE_INACTIVITY_MS = 15 * 60 * 1000;
 const TASK_PRIORITY = ['running', 'coaching', 'needs', 'joint', 'review', 'paused', 'in_progress', 'awaiting', 'queued'];
 // A web-dispatched task finished inside this window gets the compact "直派完成" highlight.
 const WEB_DIRECT_HIGHLIGHT_MS = 10 * 60 * 1000;
 const REMOTE_LIGHT_STALE_MS = 10 * 60 * 1000;
-const isSelfManagedWork = task => task.source === 'checkpoint' && task.state === 'in_progress';
-const taskPriority = task => TASK_PRIORITY.indexOf(isSelfManagedWork(task) && task.status === 'running'
-  ? task.state : task.status);
+const statusCanBeBusy = task => lifecycle({ status: task.checkpoint || task.state, reviewStatus: task.review }).status === 'in_progress';
+
+function executionInactivityMs(root, options = {}) {
+  if (Number.isFinite(Number(options.executionInactivityMs)) && Number(options.executionInactivityMs) > 0) {
+    return Math.max(3000, Number(options.executionInactivityMs));
+  }
+  const envMs = Number(process.env.AGENTDECK_INTERACTIVE_INACTIVITY_MS);
+  if (Number.isFinite(envMs) && envMs > 0) return Math.max(3000, Math.min(envMs, 24 * 60 * 60 * 1000));
+  try {
+    const config = JSON.parse(
+      fs.readFileSync(path.join(root, '.agentdeck/state/deck.config.json'), 'utf8').replace(/^\uFEFF/, '')
+    );
+    const execution = config?.execution && typeof config.execution === 'object' ? config.execution : config;
+    const minutes = Number(execution?.interactiveInactivityMinutes);
+    if (Number.isFinite(minutes) && minutes > 0) return Math.max(3000, Math.min(minutes, 24 * 60) * 60 * 1000);
+  } catch { /* documented 15-minute default */ }
+  return DEFAULT_INTERACTIVE_INACTIVITY_MS;
+}
+
+function runIsFresh(run, nowMs, inactivityMs) {
+  if (String(run?.status || '').toLowerCase() !== 'running') return false;
+  const kind = String(run.execution_kind || 'unknown').toLowerCase();
+  if (kind === 'dispatch') return true;
+  if (kind !== 'interactive' && kind !== 'review' && kind !== 'unknown') return false;
+  const activity = timestamp(run.last_activity_at || run.started_at);
+  if (!activity) return false;
+  const age = nowMs - activity;
+  return age >= -300000 && age <= inactivityMs;
+}
+const taskPriority = task => TASK_PRIORITY.indexOf(task.status);
 const NON_OFFICE_STATES = new Set(['closed', 'deferred', 'cancelled', 'async', 'open', 'queued']);
-const isCurrent = task => !task.dismissed && !NON_OFFICE_STATES.has(task.checkpoint) &&
-  !NON_OFFICE_STATES.has(task.state);
+const attached = task => task.mode !== 'review' && task.state !== 'async' && task.checkpoint !== 'async' &&
+  !(task.mode !== 'needs' && task.review !== 'failed' &&
+    (task.checkpoint === 'completed' || task.state === 'completed') && !task.executionActive);
+const isCurrent = task => attached(task) && !task.dismissed && !NON_OFFICE_STATES.has(task.checkpoint) &&
+  !NON_OFFICE_STATES.has(task.state) &&
+  lifecycle({ status: task.checkpoint || task.state, reviewStatus: task.review }).group !== 'history';
 const ISSUES = new Set([
   'blocked',
   'failed',
@@ -96,8 +132,6 @@ const ISSUES = new Set([
 const slash = (value) => value.split(path.sep).join('/');
 const timestamp = (value) =>
   Date.parse(String(value || '').replace(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)$/, '$1T$2+08:00')) || 0;
-const stat = (file) => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-const stamp = (item) => (item ? [item.dev, item.ino, item.size, item.mtimeNs, item.ctimeNs].join('/') : '-');
 
 // Language: explicit env override, then vault config, then vault layout.
 // Absent signals default to zh so existing zh vaults and tests are unchanged.
@@ -161,140 +195,6 @@ const codeFilePattern = (numbering) =>
 const codePathPattern = (numbering) =>
   new RegExp('(?:^|[\\\\/])(' + codePrefixPattern(numbering) + '-' + CODE_BODY + ')_', 'i');
 
-function readRange(file, position, length) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const buffer = Buffer.alloc(length);
-    let count = 0;
-    while (count < length) {
-      const n = fs.readSync(fd, buffer, count, length - count, position + count);
-      if (!n) break;
-      count += n;
-    }
-    return buffer.subarray(0, count);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function databaseStamp(file) {
-  const main = stat(file);
-  const wal = stat(file + '-wal');
-  const shm = stat(file + '-shm');
-  // Persistent rollback journals may be retained with a zeroed header.
-  const journal = stat(file + '-journal');
-  if (journal && journal.size > 0n && readRange(file + '-journal', 0, 8).some(Boolean))
-    throw Error('回滚事务正在写入');
-  const index = shm && wal && wal.size > 0n ? readRange(file + '-shm', 0, 96) : null;
-  if (index && (index.length !== 96 || !index.subarray(0, 48).equals(index.subarray(48)) || !index[12]))
-    throw Error('WAL 索引正在更新');
-  const walHead = wal && wal.size >= 32n ? readRange(file + '-wal', 0, 32) : null;
-  return {
-    main,
-    wal,
-    index,
-    key: [stamp(main), stamp(wal), stamp(journal), index?.toString('hex'), walHead?.toString('hex')].join('|')
-  };
-}
-
-// SQLite file format §4. Honor the published wal-index end mark. With an orphan
-// WAL (no shm), recover only its checksummed prefix ending at a commit frame.
-function committedImage(main, wal, index) {
-  if (main.length < 100 || main.toString('ascii', 0, 16) !== 'SQLite format 3\0')
-    throw Error('数据库头不完整');
-  if (!wal.length) return main;
-  if (wal.length < 32) throw Error('WAL 头尚未写完');
-  const magic = wal.readUInt32BE(0);
-  const page = wal.readUInt32BE(8);
-  const dbPage = main.readUInt16BE(16) || 0;
-  if (
-    page < 512 ||
-    page > 65536 ||
-    (page & (page - 1)) !== 0 ||
-    ![0x377f0682, 0x377f0683].includes(magic) ||
-    wal.readUInt32BE(4) !== 3007000 ||
-    page !== (dbPage === 1 ? 65536 : dbPage)
-  )
-    throw Error('WAL 格式待确认');
-  const nativeWord = os.endianness() === 'LE' ? 'readUInt32LE' : 'readUInt32BE';
-  const word = magic === 0x377f0682 ? 'readUInt32LE' : 'readUInt32BE';
-  const salt = wal.subarray(16, 24);
-  const published = index ? index[nativeWord](16) : null;
-  if (published === 0) return main;
-  if (index && !index.subarray(32, 40).equals(salt)) throw Error('WAL 正在切换代际');
-  let a = 0,
-    b = 0;
-  function checksum(start, length) {
-    for (let i = start; i < start + length; i += 8) {
-      a = (a + wal[word](i) + b) >>> 0;
-      b = (b + wal[word](i + 4) + a) >>> 0;
-    }
-  }
-  checksum(0, 24);
-  if (wal.readUInt32BE(24) !== a || wal.readUInt32BE(28) !== b) throw Error('WAL 头校验失败');
-  const stride = page + 24;
-  const frames = Math.floor((wal.length - 32) / stride);
-  if (published !== null && published > frames) throw Error('WAL 提交尚未完整');
-  let committed = 0,
-    pages = 0;
-  for (let n = 0; n < (published ?? frames); n++) {
-    const at = 32 + n * stride;
-    if (!wal.subarray(at + 8, at + 16).equals(salt) || !wal.readUInt32BE(at)) break;
-    checksum(at, 8);
-    checksum(at + 24, page);
-    if (a !== wal.readUInt32BE(at + 16) || b !== wal.readUInt32BE(at + 20)) break;
-    const size = wal.readUInt32BE(at + 4);
-    if (size) {
-      committed = n + 1;
-      pages = size;
-    }
-  }
-  if (
-    index &&
-    (committed !== published ||
-      pages !== index[nativeWord](20) ||
-      a !== index[nativeWord](24) ||
-      b !== index[nativeWord](28))
-  )
-    throw Error('WAL 提交校验待重试');
-  if (!committed) return main;
-  if (pages * page > MAX_IMAGE) throw Error('数据库超过内存快照上限');
-  const out = Buffer.alloc(pages * page);
-  main.copy(out);
-  for (let n = 0; n < committed; n++) {
-    const at = 32 + n * stride;
-    const number = wal.readUInt32BE(at);
-    if (number <= pages) wal.copy(out, (number - 1) * page, at + 24, at + stride);
-  }
-  return out;
-}
-
-function readSnapshot(file, previous, query) {
-  const before = databaseStamp(file);
-  if (!before.main) return { key: '', state: 'missing', rows: [] };
-  if (previous?.key === before.key) return previous;
-  if ([before.main, before.wal].some((s) => s && s.size > BigInt(MAX_IMAGE)))
-    throw Error('数据库超过内存快照上限');
-  const main = fs.readFileSync(file);
-  const wal = before.wal ? fs.readFileSync(file + '-wal') : Buffer.alloc(0);
-  if (databaseStamp(file).key !== before.key) throw Error('数据库正在提交');
-  const image = committedImage(main, wal, before.index);
-  // sqlite3_deserialize requires rollback format. These two bytes belong only to our private image.
-  image[18] = image[19] = 1;
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(':memory:');
-  try {
-    db.deserialize(image);
-    db.exec('PRAGMA query_only=ON');
-    return {
-      key: before.key, state: 'ok', rows: query(db),
-      fileId: before.main.dev + '/' + before.main.ino
-    };
-  } finally {
-    db.close();
-  }
-}
-
 function readTaskRows(file, previous) {
   return readSnapshot(file, previous, (db) => {
     const columns = new Set(
@@ -346,7 +246,10 @@ function readTaskExtras(file, previous, nowMs) {
     if (tables.has('task_runs')) {
       const runCols = new Set(db.prepare('PRAGMA table_info(task_runs)').all().map((c) => c.name));
       const resumedSel = runCols.has('resumed') ? 'resumed' : '0 AS resumed';
-      runs = db.prepare(`SELECT id, task_id, agent, model, effort, ${resumedSel}, status, started_at, finished_at, usage_json FROM task_runs WHERE julianday(started_at) >= julianday(?) ORDER BY id DESC`)
+      const kindSel = runCols.has('execution_kind') ? 'execution_kind' : 'NULL AS execution_kind';
+      const sessionSel = runCols.has('session_id') ? 'session_id' : 'NULL AS session_id';
+      const activitySel = runCols.has('last_activity_at') ? 'last_activity_at' : 'NULL AS last_activity_at';
+      runs = db.prepare(`SELECT id, task_id, agent, model, effort, ${resumedSel}, status, started_at, finished_at, usage_json, ${kindSel}, ${sessionSel}, ${activitySel} FROM task_runs WHERE status = 'running' OR julianday(started_at) >= julianday(?) ORDER BY id DESC`)
         .all(new Date(nowMs - TELEMETRY_HISTORY).toISOString());
     }
     const reviews = tables.has('task_reviews')
@@ -356,10 +259,10 @@ function readTaskExtras(file, previous, nowMs) {
       ? db.prepare("SELECT id, task_id, kind, message, created_at FROM notices WHERE kind = 'web_handoff' AND delivered_at IS NULL ORDER BY id DESC").all()
       : [];
     const staged = tables.has('staged_commands')
-      ? db.prepare("SELECT id, task_id, command, cwd, purpose, created_at FROM staged_commands WHERE status = 'staged' ORDER BY id DESC LIMIT 20").all()
+      ? db.prepare("SELECT sc.id, sc.task_id, sc.command, sc.cwd, sc.purpose, sc.created_at FROM staged_commands sc WHERE sc.status = 'staged' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = sc.task_id AND t.status IN ('closed','cancelled','archived')) ORDER BY sc.id DESC").all()
       : [];
     const stagedByTask = tables.has('staged_commands')
-      ? db.prepare("SELECT task_id AS taskId, COUNT(*) AS count FROM staged_commands WHERE status = 'staged' GROUP BY task_id").all()
+      ? db.prepare("SELECT sc.task_id AS taskId, COUNT(*) AS count FROM staged_commands sc WHERE sc.status = 'staged' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = sc.task_id AND t.status IN ('closed','cancelled','archived')) GROUP BY sc.task_id").all()
       : null;
     const stagedCount = stagedByTask?.reduce((total, entry) => total + entry.count, 0) || 0;
     return { runs, reviews, notices, staged, stagedByTask, stagedCount };
@@ -423,7 +326,8 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
       ? Number(output) : null;
     const freshExplicit = Number(u.freshInputTokens ?? u.fresh_input_tokens);
     const inp = Number(u.inputTokens ?? u.input_tokens);
-    const cachedRaw = Number(u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens ?? 0);
+    const cacheValue = u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadTokens ?? u.cache_read_tokens ?? u.cache_read_input_tokens;
+    const cachedRaw = cacheValue == null || cacheValue === '' ? NaN : Number(cacheValue);
     const cached = Number.isFinite(cachedRaw) && cachedRaw >= 0 ? cachedRaw : 0;
     const hasIndependentCache = u.cache_read_input_tokens !== undefined || u.cache_read_tokens !== undefined;
     let totalInput = null;
@@ -437,7 +341,7 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
     if (!Number.isFinite(totalInput) || totalInput <= 0) return { inputTokens: null, cachedTokens: null, outputTokens };
     return {
       inputTokens: totalInput,
-      cachedTokens: Math.min(totalInput, cached),
+      cachedTokens: Number.isFinite(cachedRaw) && cachedRaw >= 0 ? Math.min(totalInput, cached) : null,
       outputTokens,
     };
   };
@@ -607,7 +511,7 @@ function buildTelemetryPayload(sqlExtras, sqlRowsMap, rawRuns, nowMs, lang = 'zh
   return { runs: samples };
 }
 
-function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh') {
+function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh', coordinatorRefs = new Set()) {
   const text = lang === 'en'
     ? { handoff: 'New web handoff request', staged: 'Staged command waiting to run', takeover: 'Taking over' }
     : { handoff: '收到新的 Web 交接指令', staged: '待执行暂存命令', takeover: '接手执行' };
@@ -616,6 +520,7 @@ function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh') {
     let payload = {};
     try { payload = JSON.parse(n.message || '{}'); } catch {}
     const ref = payload.cardCode || payload.taskId || n.task_id || '';
+    if ([payload.cardCode, payload.taskId, n.task_id].some(id => coordinatorRefs.has(id))) continue;
     handoffs.push({
       id: `notice:${n.id}`,
       code: payload.cardCode || '',
@@ -628,6 +533,8 @@ function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh') {
   }
   const stagedCommands = [];
   for (const c of sqlExtras?.staged || []) {
+    if (coordinatorRefs.has(c.task_id)) continue;
+    if (stagedCommands.length === 20) break;
     const task = sqlRowsMap.get(c.task_id);
     stagedCommands.push({
       id: `cmd:${c.id}`,
@@ -635,7 +542,7 @@ function buildPendingAlerts(sqlExtras, sqlRowsMap, lang = 'zh') {
       title: task?.title || c.task_id,
       purpose: String(c.purpose || text.staged),
       command: String(c.command || ''),
-      copyCmd: String(c.command || ''),
+      notify: ['open', 'blocked'].includes(task?.status),
     });
   }
   return { handoffs, stagedCommands };
@@ -649,7 +556,7 @@ function existing(root, candidate) {
   if (!candidate) return null;
   const full = path.resolve(root, candidate);
   try {
-    return within(root, full) && within(root, fs.realpathSync(full)) && fs.statSync(full).isFile()
+    return within(root, full) && fs.statSync(full, { throwIfNoEntry: false })?.isFile() && within(root, fs.realpathSync.native(full))
       ? full
       : null;
   } catch {
@@ -692,25 +599,29 @@ function taskCode(value, file, numbering = DEFAULT_NUMBERING) {
   if (clean && codePattern(numbering).test(clean)) return clean;
   return codeFilePattern(numbering).exec(path.basename(file || ''))?.[1];
 }
-function interactionAnchor(root, relative, cache, lang = 'zh') {
+function anchorFromText(text, lang) {
+  return /^#{1,2}[ \t]+Progress and Execution History[ \t]*$/m.test(text) ? '#Progress and Execution History' :
+    /^#{1,2}[ \t]+进展与执行记录[ \t]*$/m.test(text) ? '#进展与执行记录' :
+    /^#{1,2}[ \t]+Progress & Interactions[ \t]*$/m.test(text) ? '#Progress & Interactions' :
+    /^#{1,2}[ \t]+交互记录[ \t]*$/m.test(text) ? '#交互记录' :
+        (lang === 'en' ? '#Progress & Interactions' : '#交互记录');
+}
+function interactionAnchor(root, relative, cache, lang = 'zh', notes) {
   // Current cards use i18n.json `progress`: "# Progress and Execution History" /
   // "# 进展与执行记录"; older cards keep "# Progress & Interactions" / "# 交互记录"
   // as a fallback match. A summary card itself opens at the top.
   if (!relative || SUMMARY_NAMES.has(path.basename(relative))) return null;
+  const cached = notes?.get(path.resolve(root, relative));
+  if (cached?.anchor) return cached.anchor;
   const file = existing(root, relative);
   if (file) {
     try {
-      const info = fs.statSync(file), signature = stamp(info);
+      const info = stat(file), signature = stamp(info);
       const previous = cache.get(file);
       if (previous?.signature === signature) return previous.anchor;
       const size = Math.min(Number(info.size || 0), 2 * 1024 * 1024);
       const text = readRange(file, 0, size).toString('utf8');
-      const anchor =
-        /^#{1,2}[ \t]+Progress and Execution History[ \t]*$/m.test(text) ? '#Progress and Execution History' :
-        /^#{1,2}[ \t]+进展与执行记录[ \t]*$/m.test(text) ? '#进展与执行记录' :
-        /^#{1,2}[ \t]+Progress & Interactions[ \t]*$/m.test(text) ? '#Progress & Interactions' :
-        /^#{1,2}[ \t]+交互记录[ \t]*$/m.test(text) ? '#交互记录' :
-        (lang === 'en' ? '#Progress & Interactions' : '#交互记录');
+      const anchor = anchorFromText(text, lang);
       cache.set(file, { signature, anchor });
       return anchor;
     } catch { /* Fall back to the legacy anchor. */ }
@@ -718,8 +629,16 @@ function interactionAnchor(root, relative, cache, lang = 'zh') {
   return lang === 'en' ? '#Progress & Interactions' : '#交互记录';
 }
 function displayMode(task, now) {
-  if (task.checkpoint === 'closed' || task.dismissed) return null;
-  if (ACTIVE.has(task.state)) return task.state === 'running' ? 'work' : 'queued';
+  const card = lifecycle({ status: task.checkpoint || task.state, reviewStatus: task.review });
+  if (task.dismissed || card.group === 'history' || card.status === 'async') return null;
+  if (card.group === 'deferred') return task.state === 'paused' ? 'paused' : null;
+  // Reliable live execution (including a dispatched worker) is evidence even if
+  // the card status says review/blocked. Interactive residual runs are filtered
+  // out before this point for non-busy cards.
+  if (task.executionActive) return 'work';
+  if (task.checkpoint && card.reason === 'acceptance' && !task.noCard) return 'review';
+  if (task.checkpoint && card.group === 'attention') return 'needs';
+  if (ACTIVE.has(task.state)) return null;
   if (task.state === 'paused') return 'paused';
   if (task.checkpoint === 'blocked' || task.review === 'failed') return 'needs';
   if (['deferred', 'cancelled'].includes(task.checkpoint) || task.state === 'cancelled') return null;
@@ -735,8 +654,8 @@ function displayMode(task, now) {
     (task.review === 'pending' || (task.changed && now - timestamp(task.updated) < RECENT))
   )
     return 'review';
-  if (isSelfManagedWork(task)) return 'work';
-  return null;
+  // Ownership, in_progress status and unexpired leases are workflow state, not activity.
+  return task.executionActive ? 'work' : null;
 }
 function agentKey(name) {
   const key = String(name || '').trim().toLowerCase();
@@ -832,7 +751,6 @@ function coordination(current) {
       involvement.get(agent).set(task.id, kind);
     }
   };
-  const stopped = current.filter(t => !t.runs.length);
   for (const t of current) {
     const blocked = !t.runs.length && (t.checkpoint === 'blocked' || ['blocked', 'needs_reassignment'].includes(t.state));
     const help = t.coordinationState === 'needs_help';
@@ -871,13 +789,19 @@ function coordination(current) {
   for (const group of groups) {
     const members = new Map();
     const entries = [];
+    // A parent/child link or a shared explicit collaboration id is a relationship.
+    // Multiple agents merely appearing on one task are not: require an explicit
+    // collaboration state/collaborator as well as live execution evidence.
+    const linked = group.length > 1;
     for (const t of group) {
-      const explicit = t.coordinationState === 'active';
+      const explicit = t.coordinationState === 'active' ||
+        Boolean(t.collaborator) || Boolean(t.collaborationId);
+      if (!explicit && !linked) continue;
       for (const run of t.runs) {
-        if ((explicit || run.state === 'running') && knownRole(run.agent)) entries.push([run.agent, t]);
+        if ((explicit || linked) && ACTIVE.has(run.state) && knownRole(run.agent)) entries.push([run.agent, t]);
       }
       if (explicit) {
-        const peer = knownRole(t.collaborator || t.sender);
+        const peer = knownRole(t.collaborator || (t.coordinationState === 'active' ? t.sender : ''));
         if (peer) entries.push([peer, t]);
       }
     }
@@ -897,50 +821,39 @@ function coordination(current) {
       coachingList.get(sender).push(task);
     }
   }
-  const busy = new Set(coachingList.keys());
-  for (const task of current) for (const run of task.runs) busy.add(run.agent);
-  for (const task of stopped) {
-    if (task.mode !== 'review') continue;
-    const members = participant(task, task.reviewer || task.sender);
-    // Explicit help remains the primary status when the same card also awaits review.
-    if (formal.has(task.id)) continue;
-    record('review', members);
-    const available = members.filter(([agent]) => !busy.has(agent));
-    assign('review', task.id, available);
-  }
   return { meetings, coachingList, involvement };
 }
 
-function actorTasks(agent, current, guided, involvement) {
+function actorTasks(agent, current, guided, involvement, pulseFor) {
   const active = new Map();
   const workload = { parallel: 0, running: 0, queued: 0, coaching: 0, attention: 0, active: 0 };
   for (const task of current) {
-    const running = task.runs.find(run => run.agent === agent && run.state === 'running');
+    const running = task.runs.filter(run => run.agent === agent && run.state === 'running')
+      .sort((a, b) => timestamp(b.started_at) - timestamp(a.started_at))[0];
     const queued = task.runs.find(run => run.agent === agent && run.state !== 'running');
     const run = running || queued;
-    const coaching = guided.has(task.id);
+    const coaching = !running && guided.has(task.id);
     const coordination = involvement?.get(task.id);
     const own = task.agent === agent;
-    const selfManaged = own && isSelfManagedWork(task);
+
     const awaiting = (own || knownRole(task.sender) === agent) &&
       (task.mode === 'paused' ? 'paused' : task.state === 'awaiting_round' ? 'awaiting' : null);
-    // The details view uses the same execution badge for self-managed work.
     const status = (running && 'running') || (queued && 'queued') || (coaching && 'coaching') ||
-      coordination || (selfManaged && 'running') || awaiting;
+      coordination || awaiting;
     if (!status || active.has(task.id)) continue;
     const attention = coordination === 'needs' || coordination === 'review' ? coordination : null;
-    const role = run ? 'executor' : coaching ? 'coach' : own ? 'executor' :
+    const role = run ? 'executor' : coaching ? 'coach' :
       coordination === 'review' ? 'reviewer' : 'participant';
     active.set(task.id, {
-      ...task, status, role, attention,
-      ...(run ? { state: run.state, log: run.log, round: run.round ?? task.round,
-        model: run.model,
+      ...task, status, role, attention, pulse: running ? pulseFor(task, running) : null,
+      ...(run ? { agent, state: run.state, log: run.log, round: run.round ?? task.round,
+        model: run.model, reviewing: Boolean(run.reviewRun),
         source: run.source, mode: running ? 'work' : 'queued' } : {})
     });
     if (running) workload.running++;
     if (queued && !running) workload.queued++;
     if (coaching) workload.coaching++;
-    if (run || coaching) workload.parallel++;
+    if (running) workload.parallel++;
     if (attention) workload.attention++;
   }
   const activeTasks = [...active.values()].sort((a, b) => taskPriority(a) - taskPriority(b));
@@ -1109,6 +1022,7 @@ class OfficeStore {
     this.sqlFile = path.join(this.root, '.agentdeck/state', 'agentdeck.db');
     this.heartbeatFile = path.join(this.root, '.agentdeck/state', 'remote-heartbeat.json');
     this.options = options;
+    this.executionInactivityMs = executionInactivityMs(this.root, options);
     this.cache = new Map();
     this.anchorHints = new Map();
     this.modelHints = new Map();
@@ -1154,6 +1068,8 @@ class OfficeStore {
       warnings.push(e.message);
     }
     this.indexWarning = warnings.join(' · ');
+    for (const key of this.anchorHints.keys())
+      if (!this.notes.has(key)) this.anchorHints.delete(key);
     for (const key of this.cache.keys())
       if (!this.notes.has(key) && !this.runs.has(key) && key !== this.heartbeatFile) this.cache.delete(key);
   }
@@ -1167,10 +1083,13 @@ class OfficeStore {
         return null;
       }
       if (previous?.signature === signature) return previous.value;
+      const header = json ? null : readRange(file, 0, 64 * 1024).toString('utf8');
       const value = json
         ? JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-        : frontmatter(readRange(file, 0, 64 * 1024).toString('utf8'));
-      this.cache.set(file, { signature, value, modified: Number(info.mtimeMs) });
+        : frontmatter(header);
+      // Larger cards may have their history heading beyond the header window.
+      const anchor = !json && Number(info.size) <= 64 * 1024 ? anchorFromText(header, this.lang) : null;
+      this.cache.set(file, { signature, value, anchor, modified: Number(info.mtimeMs) });
       return value;
     } catch (error) {
       this.rawWarning = error.message;
@@ -1282,7 +1201,7 @@ class OfficeStore {
     return lights.sort((a, b) => a.id.localeCompare(b.id)).slice(0, 4);
   }
   pulse(task, run, now) {
-    const startedAt = run?.started_at || task?.started_at || '';
+    const startedAt = run?.started_at || '';
     const startMs = timestamp(startedAt);
     const running = ACTIVE.has(run?.state || task?.state) && run?.state !== 'queued' && task?.state !== 'queued';
     const elapsedMs = startMs ? Math.max(0, now - startMs) : null;
@@ -1321,13 +1240,20 @@ class OfficeStore {
       mirrors = new Map(),
       cardTaskIds = new Set();
     const workbenchEntries = [];
+    const coordinatorRefs = new Set();
+    const coordinatorRawKeys = new Set();
     for (const file of this.notes) {
       const data = this.readCached(file, false);
       if (data?.task_id) cardTaskIds.add(data.task_id);
-      if (data && (data.task_id || data.ad_type === 'project_hub' || SUMMARY_NAMES.has(path.basename(file)))) {
+      if (data && (data.task_id || cardKinds.coordinators.includes(data.ad_type) || SUMMARY_NAMES.has(path.basename(file)))) {
         workbenchEntries.push({
           file: slash(path.relative(this.root, file)), data, modified: this.cache.get(file)?.modified,
         });
+      }
+      if (cardKinds.coordinators.includes(data?.ad_type)) {
+        for (const ref of [data.task_id, data.code, slash(path.relative(this.root, file))].filter(Boolean)) coordinatorRefs.add(ref);
+        if (data.raw_key) coordinatorRawKeys.add(slash(data.raw_key));
+        continue;
       }
       if (data?.task_id && data.source !== 'python') mirrors.set(data.task_id, { file, data });
       if (data?.source === 'python' && data.raw_key && within(this.root, path.resolve(this.root,data.raw_key)))
@@ -1336,8 +1262,17 @@ class OfficeStore {
     }
     const tasks = [];
     const runEvidence = new Map();
+    // SQL workflow timestamps can predate this worker by many rounds.
+    // The query returns newest runs first. A dispatch row alone cannot prove liveness.
+    const dispatchByTask = new Map();
+    for (const run of this.sqlExtras?.rows?.runs || []) {
+      if (run.execution_kind === 'dispatch' && run.status === 'running' && !dispatchByTask.has(run.task_id)) {
+        dispatchByTask.set(run.task_id, run);
+      }
+    }
     const rememberRun = (task, runId, pid) => {
-      if (!task.agent) return;
+      // A workflow mirror can be running indefinitely without a worker.
+      if (!task.agent || !Number.isSafeInteger(pid) || pid <= 0 || task.state !== 'running') return;
       const key = task.task_id || task.group || task.id;
       if (!runEvidence.has(key)) runEvidence.set(key, []);
       runEvidence.get(key).push({
@@ -1348,6 +1283,10 @@ class OfficeStore {
     };
     const sqlRows = new Map((this.sql?.rows || []).map((r) => [r.id, r]));
     const liveSqlIds = new Set(sqlRows.keys());
+    for (const row of sqlRows.values()) {
+      if (coordinatorRefs.has(slash(row.mirror_path || '')) ||
+          (row.no_card && coordinatorRefs.has(row.parent_id))) coordinatorRefs.add(row.id);
+    }
     for (const [id, { data }] of mirrors)
       if (!sqlRows.has(id))
         sqlRows.set(id, {
@@ -1359,6 +1298,7 @@ class OfficeStore {
           updated_at: data.updated_at
         });
     for (const row of sqlRows.values()) {
+      if (coordinatorRefs.has(row.id)) continue;
       const mirror = mirrors.get(row.id);
       const mirrorFile = mirror?.file || (row.mirror_path && existing(this.root, row.mirror_path));
       const isPythonMirrorTask =
@@ -1417,13 +1357,25 @@ class OfficeStore {
       }
       tasks.push(task);
       // A detached Markdown mirror can be used for navigation, but it has no live worker.
-      if (liveSqlIds.has(row.id)) rememberRun(task, task.id, row.worker_pid);
+      if (liveSqlIds.has(row.id) && Number.isSafeInteger(row.worker_pid) && row.worker_pid > 0) {
+        const dispatch = dispatchByTask.get(row.id);
+        rememberRun({
+          ...task, agent: dispatch ? agentKey(dispatch.agent) : task.agent,
+          started_at: dispatch?.started_at || null, model: dispatch?.model || task.model
+        }, task.id, row.worker_pid);
+      }
     }
+    const tasksByIdentity = new Map();
+    for (const task of tasks)
+      if (task.task_id && !tasksByIdentity.has(task.task_id)) tasksByIdentity.set(task.task_id, task);
     const groups = new Map();
+    const manifests = [];
     for (const file of this.runs) {
       const r = this.readCached(file, true);
+      if (r && typeof r === 'object') manifests.push(r);
       if (!r?.run_id || !r.agent) continue;
       const rel = path.relative(this.raw, path.dirname(file));
+      if (coordinatorRefs.has(r.task_id) || coordinatorRawKeys.has(slash(rel))) continue;
       if (![...AREAS, 'by-id'].includes(rel.split(path.sep)[0])) continue;
       if (!groups.has(rel)) groups.set(rel, []);
       groups.get(rel).push({ r, file });
@@ -1474,9 +1426,10 @@ class OfficeStore {
           t.model = this.modelHint(t.log, key);
         }
         rememberRun(t, t.id, r.pid);
-        const linked = t.task_id && tasks.find(x => x.task_id === t.task_id);
+        const linked = t.task_id && tasksByIdentity.get(t.task_id);
         if (!linked) {
           tasks.push(t);
+          if (t.task_id) tasksByIdentity.set(t.task_id, t);
           continue;
         }
         const id = linked.id;
@@ -1498,11 +1451,12 @@ class OfficeStore {
         }
       }
     }
+    const vault = this.root;
     // A historical stream identifies its worker, but does not prove a live process.
     for (const [dir, { file, data }] of notes) {
       const rel = path.relative(this.root, dir);
       if (groups.has(rel)) continue;
-      const linked = data.task_id && tasks.find(task => task.task_id === data.task_id);
+      const linked = data.task_id && tasksByIdentity.get(data.task_id);
       if (linked) {
         linked.card ||= slash(path.relative(this.root, file));
         linked.code ||= taskCode(data.code, file, this.numbering);
@@ -1530,9 +1484,43 @@ class OfficeStore {
         updated: data.updated_at,
         card: data.source === 'python' ? slash(path.relative(this.root, file)) : null,
         summary: slash(path.relative(this.root, file)),
-        transcript: notePath(this.root, dir, null, ['交互记录.md', 'Transcript.md']),
+        // Probe both legacy names only when a consumer opens the transcript.
+        get transcript() { return notePath(vault, dir, null, ['交互记录.md', 'Transcript.md']); },
         log: legacy ? slash(path.relative(this.root, legacy.file)) : null
       });
+      if (data.task_id) tasksByIdentity.set(data.task_id, tasks.at(-1));
+    }
+    // Interactive SQL runs are real execution evidence even when there is no
+    // .run.json manifest (read-only work included). Dispatch rows are already
+    // represented by the SQL task row / manifest, so only attach interactive
+    // and legacy-unclassified rows here to avoid double evidence.
+    const taskRunRows = new Map();
+    for (const run of this.sqlExtras?.rows?.runs || []) {
+      const kind = String(run.execution_kind || 'unknown').toLowerCase();
+      if (!run.task_id || kind === 'dispatch') continue;
+      if (!runIsFresh(run, now, this.executionInactivityMs)) continue;
+      if (!taskRunRows.has(run.task_id)) taskRunRows.set(run.task_id, []);
+      taskRunRows.get(run.task_id).push(run);
+    }
+    for (const task of tasks) {
+      const reviewable = (task.checkpoint || task.state) === 'completed' && task.review === 'pending';
+      const fresh = (taskRunRows.get(task.task_id) || []).filter(run =>
+        run.execution_kind === 'review' ? reviewable : statusCanBeBusy(task));
+      if (!fresh.length) continue;
+      for (const run of fresh) {
+        const key = task.task_id || task.group || task.id;
+        if (!runEvidence.has(key)) runEvidence.set(key, []);
+        runEvidence.get(key).push({
+          id: 'run:' + run.id,
+          agent: agentKey(run.agent),
+          source: 'task_run', reviewRun: run.execution_kind === 'review',
+          state: 'running',
+          model: run.model || '',
+          started_at: run.started_at,
+          last_activity_at: run.last_activity_at || run.started_at,
+          log: task.log
+        });
+      }
     }
     tasks.sort((a, b) => timestamp(b.updated) - timestamp(a.updated) || a.id.localeCompare(b.id));
     // Stale no_card slices: a subagent slice without its own card belongs to a
@@ -1569,30 +1557,38 @@ class OfficeStore {
       }
     }
     for (const task of tasks) {
+      task.card ||= task.mirror || task.summary || null;
+      task.interactionAnchor = interactionAnchor(this.root, task.card, this.anchorHints, this.lang, this.cache);
+      const records = runEvidence.get(task.task_id || task.group || task.id) || [];
+      const live = records.filter(r => ACTIVE.has(r.state));
+      const python = live.filter(r => r.source === 'python');
+      // A SQL row and Python manifest can report the same assignment. A live SQL
+      // sibling needs distinct process evidence when Python also owns this task.
+      let taskRuns = live.filter(r => r.source === 'task_run' || r.source === 'python' || !python.length ||
+        (Number.isSafeInteger(r.pid) && r.pid > 0 &&
+          python.every(p => p.agent !== r.agent && Number.isSafeInteger(p.pid) && p.pid !== r.pid)));
+      if (!statusCanBeBusy(task)) {
+        // Completed/review/wait cards stop showing interactive residuals and
+        // mirror-only statuses, but a live dispatch worker remains visible.
+        taskRuns = taskRuns.filter(run =>
+          run.reviewRun || run.source === 'python' ||
+          (run.source === 'database' && Number.isSafeInteger(run.pid) && run.pid > 0));
+      }
+      task.runs = taskRuns.map(({ pid, ...run }) => run);
+      task.executionActive = task.runs.length > 0;
       if (staleNoCard.has(task)) {
         task.mode = null;
         task.stale = true;
       } else {
         task.mode = displayMode(task, now);
       }
-      task.card ||= task.mirror || task.summary || null;
-      task.interactionAnchor = interactionAnchor(this.root, task.card, this.anchorHints, this.lang);
-      const records = runEvidence.get(task.task_id || task.group || task.id) || [];
-      const live = records.filter(r => ACTIVE.has(r.state));
-      const python = live.filter(r => r.source === 'python');
-      // A SQL row and Python manifest can report the same assignment. A live SQL
-      // sibling needs distinct process evidence when Python also owns this task.
-      task.runs = live.filter(r => r.source === 'python' || !python.length ||
-        (Number.isSafeInteger(r.pid) && r.pid > 0 &&
-          python.every(p => p.agent !== r.agent && Number.isSafeInteger(p.pid) && p.pid !== r.pid)));
-      task.runs = task.runs.map(({ pid, ...run }) => run);
       // Closed work must never surface as an active card, even when a stale manifest says otherwise.
       if (!isCurrent(task)) {
         task.pulse = null;
         continue;
       }
-      const pulse = this.pulse(task, task.runs[0] || { state: task.state, log: task.log }, now);
-      if (pulse.label) task.pulse = pulse;
+      // Runtime belongs to an actor. Never attach one actor's clock to a shared card.
+      task.pulse = null;
     }
     const remoteLights = this.remoteLights(now);
     const current = tasks.filter(task => isCurrent(task) && !staleNoCard.has(task));
@@ -1603,15 +1599,14 @@ class OfficeStore {
 
     const actors = ROSTER.map(([agent, name]) => {
       const labels = labelsFor(this.lang);
-      const mine = tasks.filter(t => t.agent === agent || t.runs.some(r => r.agent === agent));
+      const mine = current.filter(t => (!t.executionActive && t.agent === agent) || t.runs.some(r => r.agent === agent));
       const meeting = meetings.get(agent);
       const coaching = coachingList.get(agent) || [];
       const guided = new Set(coaching.map(task => task.id));
       const coachingTargets = ROSTER.map(([role]) => role).filter(role => role !== agent &&
         coaching.some(task => task.runs.some(run => run.agent === role && ACTIVE.has(run.state))));
-      const { activeTasks, workload } = actorTasks(agent, current, guided, involvement.get(agent));
-      const selfManagedWork = activeTasks.some(task => isSelfManagedWork(task) && task.mode === 'work');
-      const localWork = agent === 'gemini' && geminiActive && !meeting && !workload.parallel && !selfManagedWork;
+      const { activeTasks, workload } = actorTasks(agent, current, guided, involvement.get(agent), (task, run) => this.pulse(task, run, now));
+      const localWork = agent === 'gemini' && geminiActive && !meeting && !workload.parallel && !workload.coaching;
       const ownActive = activeTasks.find(task => task.role === 'executor');
       const own = ownActive || mine.find(t => !t.stale && isCurrent(t) && t.mode) ||
         mine.find(t => !t.stale && t.card) || mine.find(t => !t.stale) || mine[0];
@@ -1621,18 +1616,19 @@ class OfficeStore {
       const mode = (meeting && (meeting.kind === 'joint' ? 'work' : meeting.kind)) ||
         ((workload.running || workload.coaching) && 'work') || (workload.queued && 'queued') ||
         (activeTasks.some(task => task.attention === 'needs') && 'needs') ||
-        (activeTasks[0]?.status === 'paused' && 'paused') || (selfManagedWork && 'work') ||
+        (activeTasks[0]?.status === 'paused' && 'paused') ||
         (['low', 'depleted'].includes(quota.state) ? 'tired' : health === 'stale' || this.rawWarning ? 'unknown' : 'idle');
       const related = new Map(activeTasks.map(task => [task.id, taskById.get(task.id)]));
       for (const t of mine) related.set(t.id, t);
       const ownPulse = activeTasks.find(task => task.pulse)?.pulse || null;
       return {
         key: agent, agent, name, mode,
-        zone: meeting ? 'meeting' : workload.parallel || selfManagedWork ? 'work' : 'lounge',
+        zone: meeting ? 'meeting' : workload.parallel || workload.coaching ? 'work' : 'lounge',
         meeting: meeting ? { id: meeting.id, kind: meeting.kind } : null,
         skin: agent,
         label: meeting?.kind === 'joint' ? labels.joint :
           meeting?.kind === 'needs' ? labels.needsHelp : workload.coaching && !workload.running ? labels.coaching :
+          mode === 'work' && ownActive?.reviewing ? labels.reviewing :
           mode === 'tired' && quota.state === 'depleted' ? labels.quotaOut : (labels[mode] || labels.unknown),
         ...(activeModel ? { model: activeModel } : {}),
         ...(ownPulse ? { pulse: ownPulse } : {}),
@@ -1658,9 +1654,7 @@ class OfficeStore {
       if (project) projectByTaskId.set(id, project);
     }
     const rawRunsForTelemetry = [];
-    for (const file of this.runs) {
-      const runObj = this.readCached(file, true);
-      if (!runObj || typeof runObj !== 'object') continue;
+    for (const runObj of manifests) {
       const sMs = Date.parse(runObj.started_at || '');
       const fMs = Date.parse(runObj.finished_at || '');
       const taskId = typeof runObj.task_id === 'string' ? runObj.task_id.trim() : '';
@@ -1672,11 +1666,29 @@ class OfficeStore {
     }
     const telemetry = buildTelemetryPayload(
       this.sqlExtras?.rows || {}, sqlRows, rawRunsForTelemetry, now, this.lang, this.numbering, this.inbox);
-    const pendingAlerts = buildPendingAlerts(this.sqlExtras?.rows || {}, sqlRows, this.lang);
+    // Historical staging is audit evidence. Filter before limiting alerts or counting.
+    const inactive = new Set(coordinatorRefs);
+    const finished = new Set(['closed', 'completed', 'cancelled', 'archived']);
+    for (const row of sqlRows.values()) if (finished.has(row.status)) inactive.add(row.id);
+    for (const { data } of workbenchEntries) {
+      if (finished.has(data.status)) {
+        if (data.task_id) inactive.add(data.task_id);
+        if (data.code) inactive.add(data.code);
+      }
+    }
+    const extras = this.sqlExtras?.rows || {};
+    const staged = extras.staged?.filter(row => !inactive.has(row.task_id));
+    const pendingAlerts = buildPendingAlerts({ ...extras, staged }, sqlRows, this.lang, coordinatorRefs);
+    const stagedByTask = extras.stagedByTask?.filter(({ taskId }) => !inactive.has(taskId));
+    const executionTaskIds = new Set(
+      tasks
+        .filter(task => task.executionActive && task.task_id && isCurrent(task) && !staleNoCard.has(task))
+        .map(task => task.task_id)
+    );
     const workbench = buildWorkbench({
       entries: workbenchEntries, now, inbox: this.inbox, pendingAlerts, timestamp,
-      stagedByTask: this.sqlExtras?.rows?.stagedByTask, liveTaskIds: liveSqlIds,
-      stagedCount: this.sqlExtras?.rows?.stagedCount || 0,
+      stagedByTask, liveTaskIds: liveSqlIds, executionTaskIds,
+      stagedCount: stagedByTask?.reduce((total, row) => total + row.count, 0) ?? 0,
       taskCode: (code, file) => taskCode(code, file, this.numbering),
     });
     return {

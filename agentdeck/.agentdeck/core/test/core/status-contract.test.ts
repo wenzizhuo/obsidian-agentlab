@@ -3,7 +3,9 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import {
   CARD_ACTIVE_WITH_ALIASES,
+  CARD_FLAGS,
   CARD_RECENT_CLOSED_STATUSES,
+  CARD_STATUSES,
   CLAIM_REFUSED_STATUSES,
   TASK_PERSISTED_TERMINAL_STATUSES,
   TASK_STOPPABLE_STATUSES,
@@ -20,8 +22,15 @@ const shared = createRequire(import.meta.url)("../../../telemetry-shared.cjs") a
 };
 
 test("status matrix: async active, deferred not closed, closed refused for claims and waits", () => {
+  assert.deepEqual([...CARD_STATUSES], ["open", "in_progress", "deferred", "completed", "closed", "cancelled"]);
+  assert.ok(CARD_FLAGS.has("blocked") && CARD_FLAGS.has("async") && CARD_FLAGS.has("orphaned") && CARD_FLAGS.has("needs_reassignment"));
+  assert.equal(canonicalCardStatus("blocked"), "in_progress");
+  assert.equal(canonicalCardStatus("async"), "in_progress");
   assert.ok(CARD_ACTIVE_WITH_ALIASES.has("async"));
-  assert.ok(CARD_ACTIVE_WITH_ALIASES.has("deferred"));
+  assert.equal(CARD_ACTIVE_WITH_ALIASES.has("deferred"), false);
+  assert.equal(isCardActive("paused"), false);
+  assert.equal(isCardActive("completed", "passed"), false);
+  assert.equal(isCardActive("completed", "pending"), true);
   assert.ok(CARD_ACTIVE_WITH_ALIASES.has("running"), "legacy alias stays active");
   assert.equal(CARD_RECENT_CLOSED_STATUSES.has("deferred"), false);
   assert.ok(CLAIM_REFUSED_STATUSES.has("closed"));

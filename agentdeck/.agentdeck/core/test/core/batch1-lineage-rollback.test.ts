@@ -240,13 +240,18 @@ test("ensureCardTaskRow gives a card-only parent a tasks row and children bind p
     const notePath = syncObsidianTaskNote(parentId, root, root);
     assert.ok(notePath);
     const md = readFileSync(notePath, "utf8");
-    assert.match(md, /^### Subagent 1$/m);
-    assert.match(md, /^### Subagent 2$/m);
-    assert.match(md, /\[!ad-model\] 协同模型/);
-    assert.match(md, /转派 DSH → Claude Code/);
+    assert.match(md, /> \[!ad-model\] model\r?\n> `Gemini`/);
+    assert.match(md, /> \[!ad-collab\]- 协作过程/);
+    assert.match(md, /> \*\*1\.\*\* `[^`]+` · \*\*Claude Code\*\* · 已完成 — reply A/);
+    assert.match(md, /> \*\*2\.\*\* `[^`]+` · \*\*Claude Code\*\* \(`deepseek-v4\.1-flash`\) · 已完成 — \[DSH → Claude Code\] reply B/);
+    assert.match(md, /<!-- ad:sub:task-child-a -->/);
+    assert.match(md, /<!-- ad:sub:task-child-b -->/);
+    assert.doesNotMatch(md, /^### Subagent \d+$/m);
+    assert.doesNotMatch(md, /<div class="ad-receipt"/);
+    assert.match(md, /转派链路 `dsh → claude`（HTTP 429）/);
     assert.match(md, /sess-a/);
     assert.match(md, /sess-b/);
-    assert.equal((md.match(/\[!ad-trace\]- 过程细节/g) ?? []).length >= 2, true);
+    assert.equal((md.match(/\[!ad-trace\]- 执行细节/g) ?? []).length >= 2, true);
   } finally {
     cleanup();
   }

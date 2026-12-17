@@ -1,14 +1,25 @@
 {
-  "version": 1,
-  "description": "Single shared status contract. Read by TS (agentdeck/src/core/status-contract.ts), Python (agent_dispatch.py) and JS (agentdeck-office reader.cjs). Do not duplicate these sets elsewhere.",
+  "version": 3,
+  "description": "Single shared status contract (6 mutually exclusive primary card states + independent alert/runtime flags). Read by TS, Python and JS. Do not duplicate these sets elsewhere.",
+  "cardKinds": {
+    "default": "task",
+    "coordinators": ["project_hub", "sub_hub"],
+    "subHubStatuses": ["active", "archived"]
+  },
   "card": {
-    "statuses": ["open", "in_progress", "async", "deferred", "blocked", "completed", "closed", "cancelled"],
+    "statuses": ["open", "in_progress", "deferred", "completed", "closed", "cancelled"],
+    "flags": ["blocked", "async", "orphaned", "needs_reassignment", "handoff_pending", "needs_decision"],
+    "legacyFlagMap": {
+      "async": "async",
+      "blocked": "blocked",
+      "failed": "blocked",
+      "orphaned": "orphaned",
+      "needs_reassignment": "needs_reassignment"
+    },
     "labels": {
       "open": "○ 待开始",
       "in_progress": "● 进行中",
-      "async": "⟳ 外部运行中",
-      "deferred": "⏸ 暂缓/待拍板",
-      "blocked": "▲ 阻塞告警",
+      "deferred": "⏸ 暂缓",
       "completed": "✓ 待验收",
       "closed": "✔ 已结案",
       "cancelled": "✕ 已取消"
@@ -19,12 +30,28 @@
       "queued": "open",
       "running": "in_progress",
       "paused": "deferred",
-      "needs_reassignment": "blocked"
+      "async": "in_progress",
+      "blocked": "in_progress",
+      "failed": "in_progress",
+      "orphaned": "in_progress",
+      "needs_reassignment": "in_progress"
     },
-    "active": ["open", "in_progress", "async", "deferred", "blocked"],
+    "groups": {
+      "open": "open",
+      "in_progress": "in_progress",
+      "completed": "attention",
+      "deferred": "deferred",
+      "closed": "history",
+      "cancelled": "history"
+    },
+    "accepted": {
+      "status": "completed",
+      "review": "passed"
+    },
+    "active": ["open", "in_progress", "completed"],
     "terminal": ["closed", "cancelled"],
     "alert": ["blocked", "failed", "orphaned", "needs_reassignment"],
-    "recentClosed": ["closed", "completed", "cancelled"],
+    "recentClosed": ["closed", "cancelled"],
     "claimRefused": ["cancelled", "closed", "completed", "failed"],
     "runRefused": ["cancelled", "closed"]
   },

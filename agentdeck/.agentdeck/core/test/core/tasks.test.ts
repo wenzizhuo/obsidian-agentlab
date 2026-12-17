@@ -1,3 +1,4 @@
+import { initProject, upsertSubHub } from "../../src/core/project-init.js";
 import "../fixtures/isolate-env.js";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -400,7 +401,7 @@ test("an older database is upgraded in place to accept paused tasks", async () =
       const row = upgraded.prepare("SELECT status, prompt FROM tasks WHERE id = 'task-old'").get() as { status: string; prompt: string };
       assert.deepEqual({ ...row }, { status: "paused", prompt: "old work" });
       const version = upgraded.prepare("SELECT version FROM schema_info").get() as { version: number };
-      assert.equal(version.version, 26);
+      assert.equal(version.version, 29);
     } finally {
       upgraded.close();
     }
@@ -480,7 +481,7 @@ test("delegate resolves default model from agents.yaml, and serializes parallel 
       "  - ad-card",
       "source: python",
       "task_id: plan-backfill-parent",
-      "code: ad-dk.99",
+      "code: ad-ex.99",
       "title: 主控父卡",
       "status: in_progress",
       "agent: gemini-web:main",
@@ -610,6 +611,9 @@ test("delegate resolves default model from agents.yaml, and serializes parallel 
     const run1 = db.prepare("SELECT model, effort FROM task_runs WHERE task_id = ?").get(child1.id) as { model: string; effort: string };
     assert.equal(run1.model, "codex-fixture-balanced");
     assert.equal(run1.effort, "high");
+    const wire = db.prepare("SELECT effective_prompt, agent_reply FROM task_runs WHERE task_id=?").get(child1.id)!;
+    assert.equal(wire.effective_prompt, (prompt1 as unknown as { effective_prompt: string }).effective_prompt);
+    assert.ok(wire.agent_reply);
   } finally {
     db.close();
   }
@@ -626,12 +630,12 @@ test("delegate resolves default model from agents.yaml, and serializes parallel 
   }
   assert.match(parentText, new RegExp(`<!-- ad:sub:${child1.id} -->`));
   assert.match(parentText, new RegExp(`<!-- ad:sub:${child2.id} -->`));
-  assert.match(parentText, /^### Subagent 1$/m);
-  assert.match(parentText, /^### Subagent 2$/m);
-  assert.match(parentText, /> \[!ad-model\] 协同模型/);
-  assert.match(parentText, /> \[!ad-dispatch\]- Prompt/);
-  assert.match(parentText, /> \[!ad-reply\]- Reply/);
-  assert.match(parentText, /> \[!ad-trace\]- 过程细节/);
+  assert.match(parentText, /> \[!ad-model\] model/);
+  assert.match(parentText, /> \[!ad-collab\]- 协作过程/);
+  assert.match(parentText, /> > \[!ad-dispatch\]- 原始派单/);
+  assert.match(parentText, /> > \[!ad-reply\]- 真实回复/);
+  assert.match(parentText, /> > \[!ad-trace\]- 执行细节/);
+  assert.doesNotMatch(parentText, /^### Subagent \d+$/m);
 });
 
 test("worker passes hub agents.local.yaml registry to runAgent when sourceRoot differs from projectRoot", async (t) => {
@@ -681,4 +685,30 @@ test("worker passes hub agents.local.yaml registry to runAgent when sourceRoot d
   const done = await waitUntilFinished(task.id, projectRoot);
   assert.equal(done.status, "completed");
   assert.match(done.result ?? "", /Codex heard:[\s\S]*Verify hub registry override/);
+});
+
+test("a standalone worker can create a leaf under an arbitrarily nested coordinator", async t => {
+  const root = await mkdtemp(join(tmpdir(), "agentdeck-hub-child-"));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {}));
+  const vault = join(root, "vault");
+  const config = join(root, "agents.yaml");
+  const args = [fixturePath, "codex-jsonl", "{prompt}"];
+  await writeFile(config, stringify({ version: 1, agents: { fake: { displayName: "Fake", command: process.execPath,
+    run: { args }, resume: { args: [...args, "{session}"] }, output: "codex-jsonl", instructionsFile: "AGENTS.md" } } }));
+  const context = { projectRoot: root, obsidianDir: vault };
+  initProject({ ...context, name: "Alpha", code: "al", lang: "en" });
+  let parent = "Projects/Alpha/Alpha.md";
+  for (let level = 1; level <= 4; level++) {
+    parent = upsertSubHub({ ...context, title: "Branch " + level, parent }).code!;
+  }
+  const child = delegateTask({
+    agent: "fake", title: "Leaf", prompt: "Verify the standalone task.", parent, standaloneCard: true,
+    projectRoot: root, env: { AGENTDECK_AGENTS_CONFIG: config, AGENTDECK_OBSIDIAN_DIR: vault },
+  });
+  assert.equal(child.depth, 1);
+  assert.equal(child.code, parent + ".1");
+  assert.equal(child.parentId, undefined);
+  assert.equal((await waitUntilFinished(child.id, root)).status, "completed");
+  const note = await readFile(join(vault, "Projects", "Alpha", child.code + "_Leaf.md"), "utf8");
+  assert.ok(note.split("\n").includes("parent: " + parent));
 });

@@ -4,7 +4,7 @@ import { getAgentDeckPaths } from "../core/database.js";
 
 import type { RemoteProbeExecutor } from "./remote-targets.js";
 
-export type RemoteMcpMode = "readonly" | "review" | "orchestrate";
+export type RemoteMcpMode = "readonly" | "review" | "brain" | "orchestrate";
 export type RemoteMcpAuthMode = "oauth2" | "secret-path";
 
 export const DEFAULT_REMOTE_HOST = "127.0.0.1";
@@ -132,7 +132,7 @@ function normalizePublicUrl(raw: string | undefined): string | undefined {
 }
 
 function isValidMode(value: string): value is RemoteMcpMode {
-  return value === "readonly" || value === "review" || value === "orchestrate";
+  return value === "readonly" || value === "review" || value === "brain" || value === "orchestrate";
 }
 
 function parseOAuthClientEntry(raw: unknown, index: number): RemoteOAuthClientConfig {
@@ -155,7 +155,7 @@ function parseOAuthClientEntry(raw: unknown, index: number): RemoteOAuthClientCo
     .map((entry) => entry.trim().toLowerCase())
     .filter(isValidMode);
   if (scopes.length === 0) {
-    throw new Error(`OAuth client "${clientId}" must allow at least one valid scope (readonly|review|orchestrate).`);
+    throw new Error(`OAuth client "${clientId}" must allow at least one valid scope (readonly|review|brain|orchestrate).`);
   }
   const redirectUris = redirectUrisRaw
     .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
@@ -213,7 +213,7 @@ export function loadRemoteMcpConfig(
   const rawMode = (overrides.mode ?? env.AGENTDECK_REMOTE_MODE ?? localConfig.mode ?? "readonly").trim().toLowerCase();
   if (!isValidMode(rawMode)) {
     throw new Error(
-      `Unsupported AGENTDECK_REMOTE_MODE="${rawMode}". Expected "readonly", "review", or "orchestrate".`,
+      `Unsupported AGENTDECK_REMOTE_MODE="${rawMode}". Expected "readonly", "review", "brain", or "orchestrate".`,
     );
   }
 
@@ -225,7 +225,7 @@ export function loadRemoteMcpConfig(
       `Unsupported AGENTDECK_REMOTE_AUTH="${rawAuth}". Expected "oauth2" or "secret-path".`,
     );
   }
-  if ((rawMode === "review" || rawMode === "orchestrate") && rawAuth !== "oauth2") {
+  if ((rawMode === "review" || rawMode === "brain" || rawMode === "orchestrate") && rawAuth !== "oauth2") {
     throw new Error(
       `AGENTDECK_REMOTE_AUTH=oauth2 is required when AGENTDECK_REMOTE_MODE is "${rawMode}".`,
     );

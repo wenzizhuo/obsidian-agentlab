@@ -4,9 +4,6 @@
   "numbering": {
     "prefix": "ad",
     "acceptedPrefixes": ["ah"],
-    "defaultProjectMode": "hierarchical",
-    "projectModes": {},
-    "inboxStyle": "hash",
     "allowInitZero": true
   },
   "trivial": {

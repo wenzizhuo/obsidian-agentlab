@@ -1,3 +1,4 @@
+import { HUB_NOTES_END } from "../../src/core/graph.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +15,7 @@ import {
   isDefaultEmptyGraphConfig,
   PROJECT_GALAXY_PALETTE,
   syncProjectHubs,
+  upsertProjectHub,
   writeGraphPresetBundle,
 } from "../../src/core/graph.js";
 import { deckLabels } from "../../src/core/i18n.js";
@@ -35,6 +37,7 @@ test("v3 global graph uses compact pure-project colors; local graph uses 1-hop t
   assert.match(cfg.search, /-path:"任务索引\.base"/);
   assert.match(cfg.search, /-path:"Tasks\.base"/);
   assert.match(cfg.search, /-\[status:cancelled\]/);
+  assert.doesNotMatch(cfg.search, /closed|completed|passed/);
 
   // Global Graph: Dashboard + 2 pure project colors + 1 uniform Inbox color = 4 groups (zero status clutter)
   assert.equal(cfg.colorGroups.length, 4);
@@ -116,7 +119,7 @@ test("ensureGraphConfig creates, upgrades factory default, preserves custom, dis
   assert.equal(JSON.parse(readFileSync(graphPath, "utf8")).linkDistance, 105);
 });
 
-test("syncProjectHubs avoids .base wikilink hubs, upgrades legacy breadcrumbs, preserves user notes, and excludes cancelled", (t) => {
+test("syncProjectHubs avoids .base wikilink hubs, upgrades legacy breadcrumbs, preserves user notes and unifies the direct directory", (t) => {
   const root = mkdtempSync(join(tmpdir(), "agentdeck-hubs-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
 
@@ -157,15 +160,20 @@ test("syncProjectHubs avoids .base wikilink hubs, upgrades legacy breadcrumbs, p
   assert.match(hubText, /\[\[工作台\|工作台\]\]/);
   assert.doesNotMatch(hubText, /\[\[任务索引\.base/);
   assert.match(hubText, /data-href="任务索引\.base#按项目"/);
-  assert.match(hubText, /\[\[项目\/Alpha\/ad-al\.1_First\|ad-al\.1 · First Active\]\]/);
-  assert.match(hubText, /> \[!ad-hub-archive\]- 已结案归档（1）/);
-  assert.match(hubText, /\[\[项目\/Alpha\/ad-al\.2_Closed\|ad-al\.2 · Done Card\]\]/);
-  assert.doesNotMatch(hubText, /ad-al\.3/);
+  assert.match(hubText, /\[\[项目\/Alpha\/ad-al\.1_First\|First Active\]\]/);
+  assert.doesNotMatch(hubText, /ad:hub-stats|\[!ad-hub-archive\]/);
+  assert.doesNotMatch(hubText, /> \[!abstract\]- 历史/);
+  assert.match(hubText, /\[\[项目\/Alpha\/ad-al\.2_Closed\|Done Card\]\]/);
+  assert.match(hubText, /<span class="ad-code">ad-al\.3<\/span> \[\[.*\|Cancelled Card\]\]/);
+  const firstIndex = hubText.indexOf("ad-al.1_First");
+  const closedIndex = hubText.indexOf("ad-al.2_Closed");
+  const cancelledIndex = hubText.indexOf("ad-al.3_Cancelled");
+  assert.ok(firstIndex >= 0 && firstIndex < closedIndex && closedIndex < cancelledIndex);
 
   assert.equal(scanWorkbenchCards(root).length, 3);
 
   const legacyWithNote =
-    hubText.replace(
+    hubText.replace(HUB_NOTES_END, "Preserve this marker as part of the notes.\n<!-- ad:hub-stats -->\nHandwritten statistic\n<!-- /ad:hub-stats -->\n" + HUB_NOTES_END).replace(
       /<a class="internal-link"[^>]*>按项目台账<\/a>/,
       "[[任务索引.base#按项目|按项目台账]]",
     ) + "\n## Architecture Notes\n\nKeep this manual note intact.\n";
@@ -176,6 +184,7 @@ test("syncProjectHubs avoids .base wikilink hubs, upgrades legacy breadcrumbs, p
   const upgradedHub = readFileSync(hubPath, "utf8");
   assert.doesNotMatch(upgradedHub, /\[\[任务索引\.base/);
   assert.match(upgradedHub, /Keep this manual note intact\./);
+  assert.match(upgradedHub, /<!-- ad:hub-stats -->\nHandwritten statistic\n<!-- \/ad:hub-stats -->/);
 
   const res3 = refreshWorkbench(root, root, undefined, "zh");
   assert.equal(res3.updated, false);
@@ -195,7 +204,38 @@ test("syncProjectHubs avoids .base wikilink hubs, upgrades legacy breadcrumbs, p
   const enHub = readFileSync(join(enRoot, "Projects", "Beta", "Beta.md"), "utf8");
   assert.match(enHub, /\[\[Dashboard\|Dashboard\]\]/);
   assert.doesNotMatch(enHub, /\[\[Tasks\.base/);
-  assert.match(enHub, /## Active & Open Tasks/);
+  assert.match(enHub, /## Direct Children/);
+});
+
+test("direct-only Markdown hub fallback sorts siblings naturally across roles and states", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-hub-order-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const card = (code: string, adType: "task" | "sub_hub", status: string, parent?: string) => ({
+    code, taskId: "task-" + code, adType, parent, title: "Title " + code, project: "Order",
+    status, reviewStatus: "pending", handoffPending: false, hasPendingCommands: false,
+    stagedCommandsCount: 0, updatedMs: 0, relativePath: "Projects/Order/" + code + "_Title.md",
+  });
+  const cards = [
+    card("ad-or.1.10", "task", "closed"),
+    card("ad-or.1.2", "sub_hub", "archived"),
+    card("ad-or.2", "task", "in_progress"),
+    card("ad-or", "task", "open"),
+    card("ad-or.1", "sub_hub", "active"),
+    card("ad-or.1.1", "task", "in_progress", "ad-or.1"),
+    card("ad-or.3", "task", "cancelled"),
+  ];
+  const result = upsertProjectHub({ obsidianDir: root, projectName: "Order", cards, labels: deckLabels.en });
+  const markdown = readFileSync(result.fullPath, "utf8");
+  const child = markdown.split("<!-- ad:hub-children -->")[1]!.split("<!-- /ad:hub-children -->")[0]!;
+  const order = ["ad-or.1", "ad-or.1.2", "ad-or.1.10", "ad-or.2", "ad-or.3", "ad-or"];
+  let previous = -1;
+  for (const code of order) {
+    const index = child.indexOf('ad-code">' + code + "<");
+    assert.ok(index > previous, code + " follows natural sibling order");
+    previous = index;
+  }
+  assert.doesNotMatch(child, /!abstract/);
+  assert.equal(child.includes("ad-or.1.1_"), false, "the Markdown fallback stays direct-only");
 });
 
 test("discoverProjectFolders honors valid graph_color frontmatter overrides without shifting other projects", (t) => {

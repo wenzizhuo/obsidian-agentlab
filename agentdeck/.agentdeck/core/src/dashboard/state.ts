@@ -1,3 +1,5 @@
+import { listVaultCards } from "../core/card-policy.js";
+import { taskVault } from "../core/task-codes.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, openSync, readdirSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -6,6 +8,7 @@ import { describeModel, modelForTier } from "../core/tiers.js";
 import { listActiveClaims, type AgentDeckClaim } from "../core/claims.js";
 import { isChunkStale, parseChunk } from "../core/context.js";
 import { getAgentDeckPaths, openDatabase } from "../core/database.js";
+import { freshTaskRuns, readExecutionConfig } from "../core/execution.js";
 import { checkQuota, type QuotaReport } from "../core/quota.js";
 import {
   freshTokens,
@@ -54,6 +57,8 @@ export interface DashboardTask {
   updatedAt: string;
   startedAt?: string;
   finishedAt?: string;
+  /** Fresh recorded execution, including read-only work. Status/ownership/leases alone do not set this. */
+  executionActive: boolean;
 }
 
 export interface DashboardNotice {
@@ -103,7 +108,6 @@ export interface TaskDetail {
   handoffNote?: string;
 }
 
-const ACTIVE = new Set(["queued", "running"]);
 const SLOW_CACHE_MS = 30_000;
 const slowCache = new Map<string, { at: number; value: unknown }>();
 
@@ -134,7 +138,7 @@ function modelLabel(task: AgentDeckTask): string {
   }
 }
 
-function toDashboardTask(task: AgentDeckTask, projectRoot: string): DashboardTask {
+function toDashboardTask(task: AgentDeckTask, projectRoot: string, executionActive = false): DashboardTask {
   return {
     id: task.id,
     agent: task.agent,
@@ -161,6 +165,7 @@ function toDashboardTask(task: AgentDeckTask, projectRoot: string): DashboardTas
     updatedAt: task.updatedAt,
     startedAt: task.startedAt,
     finishedAt: task.finishedAt,
+    executionActive,
   };
 }
 
@@ -194,12 +199,27 @@ export async function collectDashboardState(
   projectRoot = process.cwd(),
   options: { taskLimit?: number } = {},
 ): Promise<DashboardState> {
+  const vault = taskVault(projectRoot);
+  const coordinators = vault ? listVaultCards(vault).filter(card => card.adType !== "task") : [];
+  const coordinatorIds = new Set(coordinators.flatMap(card => card.taskId ? [card.taskId] : []));
+  const coordinatorPaths = new Set(coordinators.map(card => card.relativePath));
+  const coordinatorCodes = new Set(coordinators.flatMap(card => [card.code, ...card.aliases]).filter(Boolean));
   const database = openDatabase(projectRoot);
   let taskIds: string[];
   let notices: DashboardNotice[];
   let progress: DashboardState["progress"];
   const byAgent = new Map<string, DashboardState["usageByAgent"][number]>();
+  const freshByAgent = new Map<string, Set<string>>();
+  const freshTaskAgents = new Map<string, Set<string>>();
+  const freshTaskIds = new Set<string>();
   try {
+    for (const run of freshTaskRuns(database, {config: readExecutionConfig(projectRoot)})) {
+      freshTaskIds.add(run.task_id);
+      if (!freshByAgent.has(run.agent)) freshByAgent.set(run.agent, new Set());
+      freshByAgent.get(run.agent)!.add(run.task_id);
+      if (!freshTaskAgents.has(run.task_id)) freshTaskAgents.set(run.task_id, new Set());
+      freshTaskAgents.get(run.task_id)!.add(run.agent);
+    }
     const runs = database
       .prepare("SELECT agent, usage_json FROM task_runs")
       .all() as unknown as Array<{ agent: string; usage_json: string | null }>;
@@ -220,21 +240,22 @@ export async function collectDashboardState(
       entry.outputTokens += usage.outputTokens ?? 0;
       byAgent.set(run.agent, entry);
     }
-    taskIds = (
-      database
-        .prepare(
-          `SELECT id FROM tasks
-           ORDER BY CASE WHEN status IN ('queued', 'running', 'needs_reassignment', 'paused') THEN 0 ELSE 1 END,
-                    updated_at DESC
-           LIMIT ?`,
-        )
-        .all(options.taskLimit ?? 50) as unknown as Array<{ id: string }>
-    ).map((row) => row.id);
+    const taskRows = database.prepare(`SELECT id, mirror_path, parent_id, no_card FROM tasks
+      ORDER BY CASE WHEN status IN ('queued', 'running', 'needs_reassignment', 'paused') THEN 0 ELSE 1 END,
+               updated_at DESC`).all() as { id: string; mirror_path: string | null; parent_id: string | null; no_card: number }[];
+    for (const row of taskRows) {
+      if (row.mirror_path && coordinatorPaths.has(row.mirror_path.replaceAll("\\", "/"))) coordinatorIds.add(row.id);
+    }
+    for (const row of taskRows) {
+      if (row.no_card && row.parent_id && coordinatorIds.has(row.parent_id)) coordinatorIds.add(row.id);
+    }
+    taskIds = taskRows.filter(row => !coordinatorIds.has(row.id))
+      .slice(0, options.taskLimit ?? 50).map(row => row.id);
     notices = (
       database
         .prepare(
           `SELECT id, kind, message, task_id, recipient_agent, created_at, delivered_at
-           FROM notices ORDER BY id DESC LIMIT 30`,
+           FROM notices ORDER BY id DESC`,
         )
         .all() as unknown as Array<{
         id: number;
@@ -245,7 +266,7 @@ export async function collectDashboardState(
         created_at: string;
         delivered_at: string | null;
       }>
-    ).map((row) => ({
+    ).filter(row => !row.task_id || !coordinatorIds.has(row.task_id)).slice(0, 30).map((row) => ({
       id: row.id,
       kind: row.kind,
       message: row.message,
@@ -263,7 +284,7 @@ export async function collectDashboardState(
     database.close();
   }
 
-  const tasks = taskIds.map((id) => toDashboardTask(getTask(id, projectRoot), projectRoot));
+  const tasks = taskIds.map((id) => toDashboardTask(getTask(id, projectRoot), projectRoot, freshTaskIds.has(id)));
   // Older tasks have no run log; credit their recorded usage to the agent that ran them.
   const loggedTasks = new Set(
     (() => {
@@ -292,14 +313,16 @@ export async function collectDashboardState(
     entry.outputTokens += task.usage.outputTokens;
     byAgent.set(task.agent, entry);
   }
-  const claims = listActiveClaims(projectRoot);
+  const claims = listActiveClaims(projectRoot).filter(claim =>
+    (!claim.taskId || !coordinatorIds.has(claim.taskId)) && (!claim.cardRef || !coordinatorCodes.has(claim.cardRef.toLowerCase())),
+  );
   const registry = loadAgentRegistry(undefined, projectRoot);
   const agents = await Promise.all(
     Object.entries(registry.agents).map(async ([name, adapter]) => ({
       name,
       displayName: adapter.displayName,
       quota: await cached(`quota:${name}`, () => checkQuota(name, adapter.usage, projectRoot)),
-      activeTasks: tasks.filter((task) => task.agent === name && ACTIVE.has(task.status)).length,
+      activeTasks: freshByAgent.get(name)?.size ?? 0,
     })),
   );
   const context = await cached(`context:${projectRoot}`, () => readContext(projectRoot));
@@ -308,7 +331,7 @@ export async function collectDashboardState(
     project: { name: basename(projectRoot), root: projectRoot },
     generatedAt: new Date().toISOString(),
     totals: {
-      activeTasks: tasks.filter((task) => ACTIVE.has(task.status)).length,
+      activeTasks: freshTaskIds.size,
       waitingTasks: tasks.filter((task) => task.status === "needs_reassignment").length,
       failedTasks: tasks.filter((task) => task.status === "failed" || task.status === "orphaned").length,
       activeClaims: claims.length,

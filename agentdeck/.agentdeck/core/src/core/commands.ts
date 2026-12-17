@@ -1,3 +1,4 @@
+import { assertExecutionCard } from "./card-policy.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
@@ -93,13 +94,19 @@ function encodeEnv(env: Record<string, string>): string {
 }
 
 /** Save a command for an external operator to submit later. */
-export function stageCommand(input: StageCommandInput, projectRoot = process.cwd()): StagedCommandRecord {
+export function stageCommand(
+  input: StageCommandInput,
+  projectRoot = process.cwd(),
+  stateDir?: string,
+  vault = taskVault(projectRoot),
+): StagedCommandRecord {
   const { taskId: reference, requestId, command, purpose, env = {}, prerequisites = [] } = stageCommandSchema.parse(input);
-  const taskId = resolveTaskId(reference, taskVault(projectRoot));
-  const database = openDatabase(projectRoot);
+  assertExecutionCard(vault, reference, "stage a command", stateDir);
+  const taskId = resolveTaskId(reference, vault, undefined, stateDir);
+  const database = openDatabase(projectRoot, stateDir);
   try {
     database.exec("BEGIN IMMEDIATE");
-    const task = database.prepare("SELECT source_root FROM tasks WHERE id = ?").get(taskId);
+    const task = database.prepare("SELECT source_root,status FROM tasks WHERE id = ?").get(taskId);
     if (!task) throw new Error(`Unknown task "${taskId}".`);
     const cwd = input.cwd ?? (task.source_root as string | null) ?? projectRoot;
     const envJson = encodeEnv(env);
@@ -114,6 +121,7 @@ export function stageCommand(input: StageCommandInput, projectRoot = process.cwd
         throw new Error(`Staged command request "${requestId}" conflicts with the existing payload for task "${taskId}".`);
       }
     } else {
+      if (task.status === "closed" || task.status === "cancelled") throw new Error("Cannot stage on an inactive task.");
       const now = new Date().toISOString();
       row = database.prepare(`
         INSERT INTO staged_commands (
@@ -169,6 +177,7 @@ export function updateCommand(
   const patch = updateCommandSchema.parse(input);
   const database = openDatabase(projectRoot);
   try {
+    database.exec("BEGIN IMMEDIATE");
     const current = database.prepare("SELECT * FROM staged_commands WHERE id = ?").get(id) as
       unknown as CommandRow | undefined;
     if (!current) throw new Error(`Unknown staged command "${id}".`);
@@ -180,6 +189,17 @@ export function updateCommand(
     if (current.revision !== patch.revision) throw new Error(conflict);
 
     const status = patch.status ?? current.status;
+    if (status !== current.status && (["failed","completed","cancelled"].includes(current.status) ||
+        status === "staged" || (current.status === "running" && status === "submitted"))) {
+      throw new Error("Invalid command transition. Stage a new request for a verified retry.");
+    }
+    if (status === "submitted" || status === "running") {
+      const task = database.prepare("SELECT status FROM tasks WHERE id=?").get(current.task_id);
+      if (current.status === "staged" && (task?.status === "closed" || task?.status === "cancelled"))
+        throw new Error("Cannot submit on an inactive task.");
+    }
+    if (current.ref_id && patch.refId && current.ref_id !== patch.refId)
+      throw new Error("Submission refId conflict.");
     const refId = patch.refId === undefined ? current.ref_id : patch.refId;
     const resultSummary = patch.resultSummary === undefined ? current.result_summary : patch.resultSummary;
     if ((status === "submitted" || status === "running") && !refId) {
@@ -197,6 +217,7 @@ export function updateCommand(
     `).get(status, refId, resultSummary, new Date().toISOString(), id, patch.revision) as
       unknown as CommandRow | undefined;
     if (!row) throw new Error(conflict);
+    database.exec("COMMIT");
     return fromRow(row);
   } finally {
     database.close();

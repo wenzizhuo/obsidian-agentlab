@@ -1,6 +1,8 @@
-import { cardCodePattern, codeFromCardPath, loadCardPolicy } from "../core/card-policy.js";
+import { resumeView } from "../core/resume.js";
+import { latestReviews, cardCodePattern, codeFromCardPath, findVaultCard, listVaultCards, loadCardPolicy, matchVaultCard } from "../core/card-policy.js";
 import { cardFolders } from "../core/i18n.js";
 import { splitCardSummarySections } from "../core/task-notes.js";
+import { loadProjectRoutes } from "../core/task-routing.js";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -33,6 +35,7 @@ import {
   isPathWithinRoot,
   isSensitiveRelativePath,
   isVirtualDocsWorkspace,
+  listRegisteredWorkspaces,
   listVirtualDocsEntries,
   MAX_READ_CHARS,
   MAX_READ_LINES,
@@ -49,9 +52,8 @@ import {
 } from "./remote-targets.js";
 import { registerRemoteWriteTools } from "./remote-write-tools.js";
 import {
-  CARD_ACTIVE_WITH_ALIASES,
-  CARD_ALERT_STATUSES,
-  CARD_RECENT_CLOSED_STATUSES,
+  lifecycle, isCoordinatorCardKind,
+  CARD_ALERT_STATUSES, canonicalCardStatus,
 } from "../core/status-contract.js";
 
 const READ_ONLY_ANNOTATIONS = {
@@ -62,9 +64,7 @@ const READ_ONLY_ANNOTATIONS = {
 } as const;
 
 const CARD_FOLDERS = cardFolders;
-const ACTIVE_STATUSES = CARD_ACTIVE_WITH_ALIASES;
 const ALERT_STATUSES = CARD_ALERT_STATUSES;
-const CLOSED_STATUSES = CARD_RECENT_CLOSED_STATUSES;
 
 interface AuditRecord {
   timestamp: string;
@@ -144,7 +144,7 @@ function readExistingHeartbeatClients(heartbeatPath: string): Record<string, Rem
           : [];
         out[id] = {
           agentId: typeof rec.agentId === "string" ? rec.agentId : id,
-          mode: rec.mode === "review" || rec.mode === "orchestrate" ? rec.mode : "readonly",
+          mode: rec.mode === "review" || rec.mode === "brain" || rec.mode === "orchestrate" ? rec.mode : "readonly",
           lastAt: typeof rec.lastAt === "string" ? rec.lastAt : "",
           lastTool: typeof rec.lastTool === "string" ? rec.lastTool : "",
           lastStatus: rec.lastStatus === "error" ? "error" : "ok",
@@ -161,7 +161,7 @@ function readExistingHeartbeatClients(heartbeatPath: string): Record<string, Rem
       return {
         [parsed.agent]: {
           agentId: parsed.agent,
-          mode: parsed.mode === "review" || parsed.mode === "orchestrate" ? parsed.mode : "readonly",
+          mode: parsed.mode === "review" || parsed.mode === "brain" || parsed.mode === "orchestrate" ? parsed.mode : "readonly",
           lastAt: legacyAt,
           lastTool: typeof parsed.lastTool === "string" ? parsed.lastTool : "",
           lastStatus: parsed.lastStatus === "error" ? "error" : "ok",
@@ -260,6 +260,7 @@ function extractCodeFromFilename(filePath: string, pattern?: RegExp): string | u
 }
 
 interface ScannedCard {
+  coordinator?: boolean;
   filePath: string;
   relativePath: string;
   code?: string;
@@ -272,6 +273,11 @@ interface ScannedCard {
   agent?: string;
   source?: string;
   rawKey?: string;
+  blocked?: boolean;
+  async?: boolean;
+  orphaned?: boolean;
+  needsReassignment?: boolean;
+  needsDecision?: boolean;
   handoffPending?: boolean;
   stagedCommandsCount?: number;
   hasAlert?: boolean;
@@ -363,7 +369,24 @@ function parseScannedCard(realVault: string, realFile: string, pattern: RegExp):
   const stagedCount = typeof fm.staged_commands_count === "number" && Number.isFinite(fm.staged_commands_count)
     ? fm.staged_commands_count
     : undefined;
+  const coordinator = isCoordinatorCardKind(fm.ad_type);
+  const rawStatus = typeof fm.status === "string" && fm.status.trim() ? fm.status.trim() : undefined;
+  const reviewStatus = typeof fm.review_status === "string" && fm.review_status.trim() ? fm.review_status.trim() : undefined;
+  const handoffPending = fm.handoff_pending === true;
+  const norm = rawStatus && !coordinator
+    ? lifecycle({
+        status: rawStatus,
+        reviewStatus,
+        blocked: fm.blocked === true,
+        async: fm.async === true,
+        orphaned: fm.orphaned === true,
+        needsReassignment: fm.needs_reassignment === true,
+        needsDecision: fm.needs_decision === true,
+        handoffPending,
+      })
+    : undefined;
   return {
+    coordinator,
     filePath: realFile,
     relativePath: rel,
     code,
@@ -371,12 +394,17 @@ function parseScannedCard(realVault: string, realFile: string, pattern: RegExp):
     taskId: typeof fm.task_id === "string" && fm.task_id.trim() ? fm.task_id.trim() : undefined,
     title: typeof fm.title === "string" && fm.title.trim() ? fm.title.trim() : basename(realFile, ".md"),
     project: typeof fm.project === "string" && fm.project.trim() ? fm.project.trim() : undefined,
-    status: typeof fm.status === "string" && fm.status.trim() ? fm.status.trim() : undefined,
-    reviewStatus: typeof fm.review_status === "string" && fm.review_status.trim() ? fm.review_status.trim() : undefined,
+    status: coordinator ? rawStatus : norm?.status,
+    reviewStatus,
     agent: typeof fm.agent === "string" && fm.agent.trim() ? fm.agent.trim() : undefined,
     source: typeof fm.source === "string" && fm.source.trim() ? fm.source.trim() : "card",
     rawKey: typeof fm.raw_key === "string" && fm.raw_key.trim() ? fm.raw_key.trim() : undefined,
-    handoffPending: fm.handoff_pending === true,
+    ...(norm?.flags.blocked || fm.blocked === true ? { blocked: true } : {}),
+    ...(norm?.flags.async || fm.async === true ? { async: true } : {}),
+    ...(norm?.flags.orphaned || fm.orphaned === true ? { orphaned: true } : {}),
+    ...(norm?.flags.needs_reassignment || fm.needs_reassignment === true ? { needsReassignment: true } : {}),
+    ...(norm?.flags.needs_decision || fm.needs_decision === true ? { needsDecision: true } : {}),
+    handoffPending,
     ...(stagedCount !== undefined ? { stagedCommandsCount: stagedCount } : {}),
     hasAlert: Boolean(alertSummary) || Boolean(alertMeta),
     ...(alertSummary ? { alertSummary } : {}),
@@ -520,6 +548,7 @@ function readTailLines(filePath: string, tailLines: number, maxBytes = MAX_READ_
 const LOG_METADATA_CHUNK_BYTES = 32 * 1024;
 const MAX_CARD_EVIDENCE_CHARS = 2000;
 const AH_EVIDENCE_BLOCK = /<!--\s*ad:evidence\s*-->([\s\S]*?)<!--\s*\/ad:evidence\s*-->/;
+const AH_DONE_BLOCK = /<!--\s*ad:done\s*-->([\s\S]*?)<!--\s*\/ad:done\s*-->/;
 
 interface AgentDeckLogMetadata {
   agent?: string;
@@ -580,24 +609,28 @@ function parseAgentDeckLogMetadata(filePath: string): AgentDeckLogMetadata {
   return metadata;
 }
 
-/** Flatten the card's `<!-- ad:evidence -->` callout into a short plain-text summary. */
+/** Flatten the card's `<!-- ad:evidence -->` (or fallback `<!-- ad:done -->`) callout into a short plain-text summary. */
 function extractCardEvidence(markdown: string): string | undefined {
-  const body = AH_EVIDENCE_BLOCK.exec(markdown)?.[1]?.trim();
-  if (!body) return undefined;
-  const lines: string[] = [];
-  for (const rawLine of body.split(/\r?\n/)) {
-    let line = rawLine.trim();
-    if (line.startsWith(">")) line = line.replace(/^>\s?/, "").trim();
-    const callout = /^\[!ad-[a-z0-9-]+\][+-]?\s*(.*)$/i.exec(line);
-    if (callout) {
-      line = callout[1]!.trim();
-      if (!line) continue;
+  for (const pattern of [AH_EVIDENCE_BLOCK, AH_DONE_BLOCK]) {
+    const body = pattern.exec(markdown)?.[1]?.trim();
+    if (!body) continue;
+    const lines: string[] = [];
+    for (const rawLine of body.split(/\r?\n/)) {
+      let line = rawLine.trim();
+      if (line.startsWith(">")) line = line.replace(/^>\s?/, "").trim();
+      const callout = /^\[!ad-[a-z0-9-]+\][+-]?\s*(.*)$/i.exec(line);
+      if (callout) {
+        line = callout[1]!.trim();
+        if (!line) continue;
+      }
+      if (line) lines.push(line);
     }
-    if (line) lines.push(line);
+    if (lines.length > 0) {
+      const summary = lines.join("\n");
+      return summary.length > MAX_CARD_EVIDENCE_CHARS ? summary.slice(0, MAX_CARD_EVIDENCE_CHARS) + "…" : summary;
+    }
   }
-  if (lines.length === 0) return undefined;
-  const summary = lines.join("\n");
-  return summary.length > MAX_CARD_EVIDENCE_CHARS ? summary.slice(0, MAX_CARD_EVIDENCE_CHARS) + "…" : summary;
+  return undefined;
 }
 
 function collectRunJsonFiles(rawRoot: string, maxDepth = 4): string[] {
@@ -788,20 +821,30 @@ export function registerRemoteReadOnlyTools(
     }),
   );
 
-  // 3. list_tasks
+  // 3. read_workstate_snapshot (merged workstate + filtered task ledger)
   server.registerTool(
-    "list_tasks",
+    "read_workstate_snapshot",
     {
       description:
-        "List tasks from Deck Core SQLite and Obsidian task cards (read-only merged view).",
+        "Aggregate current workstate snapshot (alerts, active/pending-review tasks, filtered task list, pending web handoffs & staged commands, and active claims) in a single read-only call.",
       annotations: READ_ONLY_ANNOTATIONS,
       inputSchema: {
+        recent_hours: z
+          .number()
+          .min(1)
+          .max(720)
+          .optional()
+          .describe("Lookback window in hours for recent activity (1..720, default: 48)."),
+        include_recent_closed: z
+          .boolean()
+          .optional()
+          .describe("Include recently closed/completed/cancelled tasks within recent_hours (default: false)."),
         status: z
           .string()
           .trim()
           .min(1)
           .optional()
-          .describe('Filter by status ("active", "all", or an exact status such as "running", "completed", "in_progress").'),
+          .describe('Optional filter for the returned tasks array ("active", "all", or an exact status such as "running", "completed", "in_progress").'),
         project: z
           .string()
           .trim()
@@ -817,142 +860,7 @@ export function registerRemoteReadOnlyTools(
         include_python_cards: z
           .boolean()
           .optional()
-          .describe("Include standalone Python task cards from Obsidian folders (default: true)."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(100)
-          .optional()
-          .describe("Maximum number of tasks to return (1..100, default: 30)."),
-      },
-    },
-    wrapTool("list_tasks", () => undefined, ({ status, project, agent, include_python_cards, limit }) => {
-      interface MergedTask {
-        code?: string;
-        task_id?: string;
-        title: string;
-        project?: string;
-        status: string;
-        agent?: string;
-        caller_agent?: string;
-        source: string;
-        card_path?: string;
-        updated_at?: string;
-      }
-
-      const byTaskId = new Map<string, MergedTask>();
-      const standalone: MergedTask[] = [];
-
-      const db = openReadOnlyDatabase(config.projectRoot, config.stateDir);
-      if (db) {
-        try {
-          const rows = db
-            .prepare(`
-              SELECT id, agent, status, title, prompt, project_name, mirror_path, caller_agent, updated_at, finished_at
-              FROM tasks
-              ORDER BY updated_at DESC
-            `)
-            .all() as Array<{
-              id: string;
-              agent: string;
-              status: string;
-              title: string | null;
-              prompt: string;
-              project_name: string | null;
-              mirror_path: string | null;
-              caller_agent: string | null;
-              updated_at: string;
-              finished_at: string | null;
-            }>;
-
-          for (const row of rows) {
-            const title = row.title?.trim() || row.prompt.split(/\r?\n/)[0]?.trim() || row.id;
-            byTaskId.set(row.id, {
-              code: row.mirror_path ? extractCodeFromFilename(row.mirror_path) : undefined,
-              task_id: row.id,
-              title,
-              project: row.project_name ?? undefined,
-              status: row.status,
-              agent: row.agent,
-              caller_agent: row.caller_agent ?? undefined,
-              source: "agentdeck",
-              card_path: row.mirror_path?.replaceAll("\\", "/") ?? undefined,
-              updated_at: row.updated_at || row.finished_at || undefined,
-            });
-          }
-        } finally {
-          db.close();
-        }
-      }
-
-      const cards = scanObsidianCards(config.obsidianDir, config.stateDir);
-      for (const card of cards) {
-        if (card.taskId && byTaskId.has(card.taskId)) {
-          const existing = byTaskId.get(card.taskId)!;
-          existing.code ||= card.code;
-          existing.card_path ||= card.relativePath;
-          existing.project ||= card.project;
-          continue;
-        }
-        if (include_python_cards === false && card.source !== "agentdeck") continue;
-        standalone.push({
-          code: card.code,
-          task_id: card.taskId,
-          title: card.title ?? basename(card.relativePath, ".md"),
-          project: card.project,
-          status: card.status ?? "unknown",
-          agent: card.agent,
-          source: card.source ?? "card",
-          card_path: card.relativePath,
-          updated_at: card.updatedAt,
-        });
-      }
-
-      let items = [...byTaskId.values(), ...standalone];
-      if (status && status.toLowerCase() !== "all") {
-        const wanted = status.toLowerCase();
-        items = wanted === "active"
-          ? items.filter((item) => ACTIVE_STATUSES.has(item.status.toLowerCase()))
-          : items.filter((item) => item.status.toLowerCase() === wanted);
-      }
-      if (project) {
-        const needle = project.toLowerCase();
-        items = items.filter((item) => (item.project ?? "").toLowerCase().includes(needle));
-      }
-      if (agent) {
-        const needle = agent.toLowerCase();
-        items = items.filter((item) => (item.agent ?? "").toLowerCase() === needle);
-      }
-
-      items.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
-      const capped = items.slice(0, limit ?? 30);
-      return jsonReply({
-        total: items.length,
-        returned: capped.length,
-        tasks: capped,
-      });
-    }),
-  );
-
-  // 3b. read_workstate_snapshot
-  server.registerTool(
-    "read_workstate_snapshot",
-    {
-      description:
-        "Aggregate current workstate snapshot (alerts, active/pending-review tasks, pending web handoffs & staged commands, and active claims) in a single read-only call.",
-      annotations: READ_ONLY_ANNOTATIONS,
-      inputSchema: {
-        recent_hours: z
-          .number()
-          .min(1)
-          .max(720)
-          .optional()
-          .describe("Lookback window in hours for recent activity (1..720, default: 48)."),
-        include_recent_closed: z
-          .boolean()
-          .optional()
-          .describe("Include recently closed/completed/cancelled tasks within recent_hours (default: false)."),
+          .describe("Include standalone Python task cards in tasks (default: true)."),
         max_items: z
           .number()
           .int()
@@ -962,7 +870,7 @@ export function registerRemoteReadOnlyTools(
           .describe("Maximum items per section (1..100, default: 20)."),
       },
     },
-    wrapTool("read_workstate_snapshot", () => undefined, ({ recent_hours, include_recent_closed, max_items }) => {
+    wrapTool("read_workstate_snapshot", () => undefined, ({ recent_hours, include_recent_closed, status, project, agent, include_python_cards, max_items }) => {
       const lookbackHours = recent_hours ?? 48;
       const includeClosed = include_recent_closed ?? false;
       const maxItems = max_items ?? 20;
@@ -988,6 +896,7 @@ export function registerRemoteReadOnlyTools(
       let commandsTotal: number | null = null;
       let claimsTotal: number | null = null;
       const cards = scanObsidianCards(config.obsidianDir, config.stateDir);
+      const mergedTaskIds = new Set<string>();
       const cardByTaskId = new Map<string, ScannedCard>();
       for (const card of cards) {
         if (card.taskId) cardByTaskId.set(card.taskId, card);
@@ -999,6 +908,11 @@ export function registerRemoteReadOnlyTools(
         title: string;
         project?: string;
         status: string;
+        blocked?: boolean;
+        async?: boolean;
+        orphaned?: boolean;
+        needs_reassignment?: boolean;
+        needs_decision?: boolean;
         review_status?: string;
         reason: string;
         alert_meta?: Record<string, unknown>;
@@ -1011,6 +925,11 @@ export function registerRemoteReadOnlyTools(
         title: string;
         project?: string;
         status: string;
+        blocked?: boolean;
+        async?: boolean;
+        orphaned?: boolean;
+        needs_reassignment?: boolean;
+        needs_decision?: boolean;
         review_status?: string;
         agent?: string;
         next_summary?: string;
@@ -1019,14 +938,35 @@ export function registerRemoteReadOnlyTools(
         card_path?: string;
         updated_at?: string;
       }
+      interface MergedTask {
+        code?: string;
+        task_id?: string;
+        title: string;
+        project?: string;
+        status: string;
+        blocked?: boolean;
+        async?: boolean;
+        orphaned?: boolean;
+        needs_reassignment?: boolean;
+        needs_decision?: boolean;
+        agent?: string;
+        caller_agent?: string;
+        source: string;
+        card_path?: string;
+        updated_at?: string;
+      }
 
       const alertMap = new Map<string, SnapshotAlert>();
       const activeTaskMap = new Map<string, SnapshotTask>();
+      const ledgerByTaskId = new Map<string, MergedTask>();
+      const ledgerStandalone: MergedTask[] = [];
+      const ledgerReviews = new Map<string, string>();
       const webHandoffs: Array<Record<string, unknown>> = [];
       const stagedCommands: Array<Record<string, unknown>> = [];
       const activeClaims: Array<Record<string, unknown>> = [];
 
       let db;
+      const suppressedCardlessIds = new Set<string>();
       try {
         db = openReadOnlyDatabase(config.projectRoot, config.stateDir);
       } catch {
@@ -1036,7 +976,7 @@ export function registerRemoteReadOnlyTools(
         try {
           const readTasks = () => db
             .prepare(`
-              SELECT id, agent, status, title, prompt, project_name, mirror_path, error, updated_at, finished_at
+              SELECT id, agent, status, title, prompt, project_name, mirror_path, caller_agent, error, updated_at, finished_at, no_card, dismissed_at, parent_id
               FROM tasks
               ORDER BY updated_at DESC
             `)
@@ -1048,9 +988,13 @@ export function registerRemoteReadOnlyTools(
               prompt: string;
               project_name: string | null;
               mirror_path: string | null;
+              caller_agent: string | null;
               error: string | null;
               updated_at: string;
               finished_at: string | null;
+              no_card: number | null;
+              dismissed_at: string | null;
+              parent_id: string | null;
             }>;
 
           let taskRows: ReturnType<typeof readTasks> = [];
@@ -1060,38 +1004,37 @@ export function registerRemoteReadOnlyTools(
           } catch {
             // Read notice, staged command, and claim sections independently.
           }
-          const latestReviewByTask = new Map<string, string>();
-          try {
-            const reviewRows = db
-              .prepare(`
-                SELECT r.task_id, r.status
-                FROM task_reviews r
-                JOIN (
-                  SELECT task_id, MAX(delivery_round) AS max_round
-                  FROM task_reviews
-                  GROUP BY task_id
-                ) latest ON latest.task_id = r.task_id AND latest.max_round = r.delivery_round
-              `)
-              .all() as Array<{ task_id: string; status: string }>;
-            for (const row of reviewRows) latestReviewByTask.set(row.task_id, row.status);
-          } catch {
-            // Best-effort review lookup.
-          }
+          const latestReviewByTask = latestReviews(db);
+          for (const [id, rev] of latestReviewByTask) ledgerReviews.set(id, rev);
+
+          const tasksById = new Map(taskRows.map(row => [row.id, row]));
+          const isTerminalTask = (taskId?: string | null): boolean => {
+            if (!taskId) return false;
+            const card = cardByTaskId.get(taskId);
+            if (card) {
+              if (card.coordinator) return true;
+              if (card.status) {
+                const st = lifecycle(card).status;
+                return st === "closed" || st === "cancelled";
+              }
+            }
+            const task = tasksById.get(taskId);
+            if (!task) return false;
+            const st = canonicalCardStatus(task.status);
+            return st === "closed" || st === "cancelled";
+          };
+          const isParentTerminal = (parentId: string | null): boolean => isTerminalTask(parentId);
 
           const stagedCountByTask = new Map<string, number>();
           try {
-            const counts = db.prepare("SELECT task_id, COUNT(*) AS total FROM staged_commands WHERE status='staged' GROUP BY task_id")
-              .all() as Array<{ task_id: string; total: number }>;
-            for (const row of counts) stagedCountByTask.set(row.task_id, row.total);
             const stagedRows = db
               .prepare(`
                 SELECT sc.id, sc.task_id, sc.command, sc.cwd, sc.purpose, sc.revision, sc.created_at
                 FROM staged_commands sc
                 WHERE sc.status = 'staged'
                 ORDER BY sc.created_at DESC
-                LIMIT ?
               `)
-              .all(maxItems) as Array<{
+              .all() as Array<{
                 id: string;
                 task_id: string;
                 command: string;
@@ -1100,8 +1043,11 @@ export function registerRemoteReadOnlyTools(
                 revision: number;
                 created_at: string;
               }>;
-            const tasksById = new Map(taskRows.map(row => [row.id, row]));
-            for (const row of stagedRows) {
+            const activeStagedRows = stagedRows.filter((row) => !isTerminalTask(row.task_id));
+            for (const row of activeStagedRows) {
+              stagedCountByTask.set(row.task_id, (stagedCountByTask.get(row.task_id) ?? 0) + 1);
+            }
+            for (const row of activeStagedRows.slice(0, maxItems)) {
               const card = cardByTaskId.get(row.task_id);
               const task = tasksById.get(row.task_id);
               stagedCommands.push({
@@ -1116,7 +1062,7 @@ export function registerRemoteReadOnlyTools(
                 created_at: row.created_at,
               });
             }
-            commandsTotal = counts.reduce((total, row) => total + row.total, 0);
+            commandsTotal = activeStagedRows.length;
           } catch {
             // Best-effort staged command lookup.
           }
@@ -1128,33 +1074,93 @@ export function registerRemoteReadOnlyTools(
             const cardPath = card?.relativePath ?? row.mirror_path?.replaceAll("\\", "/") ?? undefined;
             const updatedAt = card?.updatedAt ?? (row.updated_at || row.finished_at || undefined);
             const reviewStatus = card?.reviewStatus ?? latestReviewByTask.get(row.id);
-            const statusLower = row.status.toLowerCase();
-            const isAlert = ALERT_STATUSES.has(statusLower) || reviewStatus === "failed" || Boolean(row.error?.trim()) || Boolean(card?.hasAlert);
-            if (isAlert && statusLower !== "closed" && statusLower !== "cancelled") {
+            mergedTaskIds.add(row.id);
+            if (card?.coordinator) continue;
+            // Markdown card status is the single source of truth whenever a card exists on disk.
+            const effectiveStatus = card?.status ?? row.status;
+            const state = lifecycle({
+              status: effectiveStatus,
+              reviewStatus,
+              blocked: card?.blocked,
+              async: card?.async,
+              orphaned: card?.orphaned,
+              needsReassignment: card?.needsReassignment,
+              needsDecision: card?.needsDecision,
+              handoffPending: card?.handoffPending,
+            });
+            const normalizedStatus = state.status || effectiveStatus;
+            const isCardless = !card && (row.no_card === 1 || !row.mirror_path);
+            const rawLower = (row.status || "").trim().toLowerCase();
+            const updatedMs = parseUpdatedMs(updatedAt);
+            const suppressCardless = isCardless && (
+              Boolean(row.dismissed_at) ||
+              isParentTerminal(row.parent_id) ||
+              rawLower === "completed" ||
+              rawLower === "closed" ||
+              rawLower === "cancelled" ||
+              ((rawLower === "failed" || rawLower === "orphaned") && updatedMs < cutoffMs)
+            );
+            if (suppressCardless) suppressedCardlessIds.add(row.id);
+            ledgerByTaskId.set(row.id, {
+              code,
+              task_id: row.id,
+              title,
+              project: card?.project ?? row.project_name ?? undefined,
+              status: normalizedStatus,
+              ...(state.flags.blocked ? { blocked: true } : {}),
+              ...(state.flags.async ? { async: true } : {}),
+              ...(state.flags.orphaned ? { orphaned: true } : {}),
+              ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+              ...(state.flags.needs_decision ? { needs_decision: true } : {}),
+              agent: card?.agent ?? row.agent,
+              caller_agent: row.caller_agent ?? undefined,
+              source: "agentdeck",
+              card_path: cardPath,
+              updated_at: updatedAt,
+            });
+            const statusLower = normalizedStatus.toLowerCase();
+            const isAlert = ALERT_STATUSES.has(statusLower) || state.flags.blocked || state.flags.orphaned
+              || state.flags.needs_reassignment || state.flags.needs_decision || reviewStatus === "failed"
+              || Boolean(row.error?.trim()) || Boolean(card?.hasAlert);
+            if (isAlert && state.current && !suppressCardless) {
               alertMap.set(row.id, {
                 code,
                 task_id: row.id,
                 title,
                 project: card?.project ?? row.project_name ?? undefined,
-                status: row.status,
+                status: normalizedStatus,
+                ...(state.flags.blocked ? { blocked: true } : {}),
+                ...(state.flags.async ? { async: true } : {}),
+                ...(state.flags.orphaned ? { orphaned: true } : {}),
+                ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+                ...(state.flags.needs_decision ? { needs_decision: true } : {}),
                 ...(reviewStatus ? { review_status: reviewStatus } : {}),
-                reason: row.error?.trim() || card?.alertSummary || (reviewStatus === "failed" ? "review_failed" : row.status),
+                reason: row.error?.trim() || card?.alertSummary
+                  || (state.flags.blocked ? "blocked" : state.flags.orphaned ? "orphaned"
+                    : state.flags.needs_reassignment ? "needs_reassignment"
+                    : state.flags.needs_decision ? "needs_decision"
+                    : reviewStatus === "failed" ? "review_failed" : row.status),
                 ...(card?.alertMeta ? { alert_meta: card.alertMeta } : {}),
                 card_path: cardPath,
                 updated_at: updatedAt,
               });
             }
 
-            const isActive = ACTIVE_STATUSES.has(statusLower) || (statusLower === "completed" && reviewStatus === "pending");
-            const isRecentClosed = includeClosed && CLOSED_STATUSES.has(statusLower) && parseUpdatedMs(updatedAt) >= cutoffMs;
-            if (isActive || isRecentClosed) {
+            const isActive = state.current;
+            const isRecentClosed = includeClosed && state.group === "history" && updatedMs >= cutoffMs;
+            if ((isActive && !suppressCardless) || (isRecentClosed && !isCardless)) {
               const stagedCount = commandsTotal !== null ? stagedCountByTask.get(row.id) ?? 0 : card?.stagedCommandsCount;
               activeTaskMap.set(row.id, {
                 code,
                 task_id: row.id,
                 title,
                 project: card?.project ?? row.project_name ?? undefined,
-                status: row.status,
+                status: normalizedStatus,
+                ...(state.flags.blocked ? { blocked: true } : {}),
+                ...(state.flags.async ? { async: true } : {}),
+                ...(state.flags.orphaned ? { orphaned: true } : {}),
+                ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+                ...(state.flags.needs_decision ? { needs_decision: true } : {}),
                 ...(reviewStatus ? { review_status: reviewStatus } : {}),
                 agent: card?.agent ?? row.agent,
                 ...(card?.nextSummary ? { next_summary: card.nextSummary } : {}),
@@ -1253,64 +1259,135 @@ export function registerRemoteReadOnlyTools(
         }
       }
 
-      // Merge standalone Python/Vault cards into alerts & active_tasks.
+      // Merge standalone Python/Vault cards into alerts, active_tasks, and task ledger.
       for (const card of cards) {
         const key = card.taskId ?? card.relativePath;
-        const statusLower = (card.status ?? "").toLowerCase();
-        const isAlert = ALERT_STATUSES.has(statusLower) || card.reviewStatus === "failed" || Boolean(card.hasAlert);
-        if (isAlert && statusLower !== "closed" && statusLower !== "cancelled" && !alertMap.has(key)) {
-          alertMap.set(key, {
-            code: card.code,
-            task_id: card.taskId,
-            title: card.title ?? basename(card.relativePath, ".md"),
-            project: card.project,
-            status: card.status ?? "unknown",
-            ...(card.reviewStatus ? { review_status: card.reviewStatus } : {}),
-            reason: card.alertSummary || (card.reviewStatus === "failed" ? "review_failed" : card.status ?? "alert"),
-            card_path: card.relativePath,
-            updated_at: card.updatedAt,
-          });
+        if (card.coordinator) {
+          if (card.taskId) ledgerByTaskId.delete(card.taskId);
+          continue;
         }
+        if (card.reviewStatus) ledgerReviews.set(key, card.reviewStatus);
+        if (!mergedTaskIds.has(key)) {
+          const state = lifecycle(card);
+          const statusLower = (card.status ? state.status : "").toLowerCase();
+          const isAlert = ALERT_STATUSES.has(statusLower) || state.flags.blocked || state.flags.orphaned
+            || state.flags.needs_reassignment || state.flags.needs_decision || card.reviewStatus === "failed" || Boolean(card.hasAlert);
+          if (isAlert && state.current && !alertMap.has(key)) {
+            alertMap.set(key, {
+              code: card.code,
+              task_id: card.taskId,
+              title: card.title ?? basename(card.relativePath, ".md"),
+              project: card.project,
+              status: card.status ? state.status : "unknown",
+              ...(state.flags.blocked ? { blocked: true } : {}),
+              ...(state.flags.async ? { async: true } : {}),
+              ...(state.flags.orphaned ? { orphaned: true } : {}),
+              ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+              ...(state.flags.needs_decision ? { needs_decision: true } : {}),
+              ...(card.reviewStatus ? { review_status: card.reviewStatus } : {}),
+              reason: card.alertSummary
+                || (state.flags.blocked ? "blocked" : state.flags.orphaned ? "orphaned"
+                  : state.flags.needs_reassignment ? "needs_reassignment"
+                  : state.flags.needs_decision ? "needs_decision"
+                  : card.reviewStatus === "failed" ? "review_failed" : card.status ?? "alert"),
+              card_path: card.relativePath,
+              updated_at: card.updatedAt,
+            });
+          }
 
-        const isActive =
-          ACTIVE_STATUSES.has(statusLower) ||
-          (statusLower === "completed" && card.reviewStatus === "pending") ||
-          Boolean(card.handoffPending);
-        const isRecentClosed = includeClosed && CLOSED_STATUSES.has(statusLower) && parseUpdatedMs(card.updatedAt) >= cutoffMs;
-        if ((isActive || isRecentClosed) && !activeTaskMap.has(key)) {
-          activeTaskMap.set(key, {
-            code: card.code,
-            task_id: card.taskId,
-            title: card.title ?? basename(card.relativePath, ".md"),
-            project: card.project,
-            status: card.status ?? "unknown",
-            ...(card.reviewStatus ? { review_status: card.reviewStatus } : {}),
-            agent: card.agent,
-            ...(card.nextSummary ? { next_summary: card.nextSummary } : {}),
-            ...(card.handoffPending ? { handoff_pending: true } : {}),
-            ...(card.stagedCommandsCount && card.stagedCommandsCount > 0 ? { staged_commands_count: card.stagedCommandsCount } : {}),
-            card_path: card.relativePath,
-            updated_at: card.updatedAt,
-          });
+          const isActive = state.current;
+          const isRecentClosed = includeClosed && state.group === "history" && parseUpdatedMs(card.updatedAt) >= cutoffMs;
+          if ((isActive || isRecentClosed) && !activeTaskMap.has(key)) {
+            activeTaskMap.set(key, {
+              code: card.code,
+              task_id: card.taskId,
+              title: card.title ?? basename(card.relativePath, ".md"),
+              project: card.project,
+              status: card.status ? state.status : "unknown",
+              ...(state.flags.blocked ? { blocked: true } : {}),
+              ...(state.flags.async ? { async: true } : {}),
+              ...(state.flags.orphaned ? { orphaned: true } : {}),
+              ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+              ...(state.flags.needs_decision ? { needs_decision: true } : {}),
+              ...(card.reviewStatus ? { review_status: card.reviewStatus } : {}),
+              agent: card.agent,
+              ...(card.nextSummary ? { next_summary: card.nextSummary } : {}),
+              ...(card.handoffPending ? { handoff_pending: true } : {}),
+              ...(card.stagedCommandsCount && card.stagedCommandsCount > 0 ? { staged_commands_count: card.stagedCommandsCount } : {}),
+              card_path: card.relativePath,
+              updated_at: card.updatedAt,
+            });
+          }
         }
+        if (card.taskId && ledgerByTaskId.has(card.taskId)) {
+          const existing = ledgerByTaskId.get(card.taskId)!;
+          existing.code ||= card.code;
+          if (card.status) {
+            const s = lifecycle(card);
+            existing.status = s.status;
+          }
+          existing.card_path ||= card.relativePath;
+          existing.project ||= card.project;
+          continue;
+        }
+        if (include_python_cards === false && card.source !== "agentdeck") continue;
+        ledgerStandalone.push({
+          code: card.code,
+          task_id: card.taskId,
+          title: card.title ?? basename(card.relativePath, ".md"),
+          project: card.project,
+          status: card.status ? lifecycle(card).status : "unknown",
+          ...(card.blocked ? { blocked: true } : {}),
+          ...(card.async ? { async: true } : {}),
+          ...(card.orphaned ? { orphaned: true } : {}),
+          ...(card.needsReassignment ? { needs_reassignment: true } : {}),
+          ...(card.needsDecision ? { needs_decision: true } : {}),
+          agent: card.agent,
+          source: card.source ?? "card",
+          card_path: card.relativePath,
+          updated_at: card.updatedAt,
+        });
       }
 
       const sortByUpdatedDesc = <T extends { updated_at?: string }>(arr: T[]): T[] =>
         arr.sort((a, b) => parseUpdatedMs(b.updated_at) - parseUpdatedMs(a.updated_at));
 
-      const alerts = sortByUpdatedDesc([...alertMap.values()]).slice(0, maxItems);
-      const activeTasks = sortByUpdatedDesc([...activeTaskMap.values()]).slice(0, maxItems);
+      const projectNeedle = project?.trim().toLowerCase();
+      const agentNeedle = agent?.trim().toLowerCase();
+      const matchesScope = <T extends { project?: string; agent?: string }>(item: T): boolean => {
+        if (projectNeedle && !(item.project ?? "").toLowerCase().includes(projectNeedle)) return false;
+        if (agentNeedle && (item.agent ?? "").toLowerCase() !== agentNeedle) return false;
+        return true;
+      };
+
+      const filteredAlerts = [...alertMap.values()].filter((item) => !projectNeedle || (item.project ?? "").toLowerCase().includes(projectNeedle));
+      const filteredActiveTasks = [...activeTaskMap.values()].filter(matchesScope);
+      const alerts = sortByUpdatedDesc(filteredAlerts).slice(0, maxItems);
+      const activeTasks = sortByUpdatedDesc(filteredActiveTasks).slice(0, maxItems);
+
+      let mergedTasks = [...ledgerByTaskId.values(), ...ledgerStandalone];
+      if (status && status.toLowerCase() !== "all") {
+        const wanted = status.toLowerCase();
+        mergedTasks = wanted === "active"
+          ? mergedTasks.filter((item) => !(item.task_id && suppressedCardlessIds.has(item.task_id)) && lifecycle({ status: item.status, reviewStatus: ledgerReviews.get(item.task_id ?? item.card_path ?? "") }).current)
+          : mergedTasks.filter((item) => item.status.toLowerCase() === wanted || item.status.toLowerCase() === canonicalCardStatus(wanted));
+      }
+      mergedTasks = mergedTasks.filter(matchesScope);
+      mergedTasks.sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
+      const cappedTasks = mergedTasks.slice(0, maxItems);
 
       const counts = {
-        alerts: vaultAvailable || tasksAvailable ? alertMap.size : null,
-        active_tasks: vaultAvailable || tasksAvailable ? activeTaskMap.size : null,
+        alerts: vaultAvailable || tasksAvailable ? filteredAlerts.length : null,
+        active_tasks: vaultAvailable || tasksAvailable ? filteredActiveTasks.length : null,
         web_handoffs: handoffTotal,
         staged_commands: commandsTotal,
         active_claims: claimsTotal,
+        tasks: vaultAvailable || tasksAvailable ? mergedTasks.length : null,
       };
       const returnedCounts = {
         alerts: alerts.length, active_tasks: activeTasks.length, web_handoffs: webHandoffs.length,
         staged_commands: stagedCommands.length, active_claims: activeClaims.length,
+        tasks: cappedTasks.length,
       };
       return jsonReply({
         generated_at: nowIso,
@@ -1325,11 +1402,164 @@ export function registerRemoteReadOnlyTools(
         },
         alerts,
         active_tasks: activeTasks,
+        tasks_total: mergedTasks.length,
+        tasks: cappedTasks,
         pending_handoffs: {
           web_handoffs: webHandoffs,
           staged_commands: stagedCommands,
         },
         active_claims: activeClaims,
+      });
+    }),
+  );
+
+  // 3c. read_hub_overview
+  server.registerTool(
+    "read_hub_overview",
+    {
+      description:
+        "Read a project_hub or sub_hub coordinator card together with its direct children and aggregated status summary in a single call.",
+      annotations: READ_ONLY_ANNOTATIONS,
+      inputSchema: {
+        ref: z.string().trim().min(1).describe("Coordinator card code (e.g. ad-dk.16.8), task_id, relative card path, or project name."),
+        include_archived: z.boolean().optional().describe("Include closed, cancelled, or archived children (default: false)."),
+        max_children: z.number().int().min(1).max(200).optional().describe("Maximum child cards to return (1..200, default: 50)."),
+      },
+    },
+    wrapTool("read_hub_overview", ({ ref }) => ref, ({ ref, include_archived, max_children }) => {
+      const vaultCards = listVaultCards(config.obsidianDir, config.stateDir);
+      let target = findVaultCard(config.obsidianDir, ref, config.stateDir);
+      if (!target) {
+        const needle = ref.trim().toLowerCase();
+        target = vaultCards.find((c) => c.adType === "project_hub" && c.project?.toLowerCase() === needle)
+          ?? matchVaultCard(vaultCards, ref, config.obsidianDir);
+      }
+      if (!target) {
+        throw new Error(`Hub card not found for reference "${ref}".`);
+      }
+      if (!isCoordinatorCardKind(target.adType)) {
+        throw new Error(`Card "${target.code || target.relativePath}" is an execution task (${target.adType}); use read_task_card instead.`);
+      }
+
+      const fullPath = resolve(config.obsidianDir, target.relativePath);
+      const raw = existsSync(fullPath) ? readFileSync(fullPath, "utf8") : "";
+      const extractHubBlock = (name: string): string | undefined => {
+        const re = new RegExp(`<!--\\s*ad:${name}\\s*-->([\\s\\S]*?)<!--\\s*/ad:${name}\\s*-->`);
+        const m = re.exec(raw);
+        if (!m?.[1]) return undefined;
+        const text = m[1].trim();
+        return text || undefined;
+      };
+
+      const directChildren = vaultCards.filter((card) => {
+        if (card.relativePath === target!.relativePath || card.adType === "project_hub") return false;
+        if (target!.adType === "project_hub") {
+          if (card.project !== target!.project) return false;
+          if (!card.parent) return true;
+          const resolvedParent = matchVaultCard(vaultCards, card.parent, config.obsidianDir);
+          return resolvedParent?.relativePath === target!.relativePath;
+        }
+        if (!card.parent) return false;
+        const resolvedParent = matchVaultCard(vaultCards, card.parent, config.obsidianDir);
+        return resolvedParent?.relativePath === target!.relativePath;
+      });
+
+      const byStatus: Record<string, number> = {};
+      let activeCount = 0;
+      let subHubs = 0;
+      let tasks = 0;
+      for (const child of directChildren) {
+        const st = (child.status || (child.adType === "sub_hub" ? "active" : "open")).toLowerCase();
+        byStatus[st] = (byStatus[st] ?? 0) + 1;
+        if (child.adType === "sub_hub") {
+          subHubs += 1;
+          if (st !== "archived") activeCount += 1;
+        } else {
+          tasks += 1;
+          if (lifecycle(child).current) activeCount += 1;
+        }
+      }
+
+      const showArchived = include_archived === true;
+      const visibleChildren = directChildren
+        .filter((child) => {
+          if (showArchived) return true;
+          const st = (child.status || "").toLowerCase();
+          return st !== "closed" && st !== "cancelled" && st !== "archived";
+        })
+        .sort((a, b) => a.code.localeCompare(b.code, "en", { numeric: true }));
+
+      const capped = visibleChildren.slice(0, max_children ?? 50).map((child) => ({
+        ad_type: child.adType,
+        code: child.code,
+        task_id: child.taskId,
+        title: child.title,
+        status: child.status,
+        ...(child.reviewStatus ? { review_status: child.reviewStatus } : {}),
+        ...(child.parent ? { parent: child.parent } : {}),
+        card_path: child.relativePath,
+        updated_at: child.updatedAt,
+      }));
+
+      return jsonReply({
+        hub: {
+          ad_type: target.adType,
+          code: target.code,
+          task_id: target.taskId,
+          title: target.title,
+          project: target.project,
+          status: target.status,
+          ...(target.parent ? { parent: target.parent } : {}),
+          ...(target.workspace ? { workspace: target.workspace } : {}),
+          card_path: target.relativePath,
+          updated_at: target.updatedAt,
+          ...(extractHubBlock("hub-goal") ? { goal: extractHubBlock("hub-goal") } : {}),
+          ...(extractHubBlock("hub-notes") ? { notes: extractHubBlock("hub-notes") } : {}),
+        },
+        summary: {
+          total: directChildren.length,
+          active: activeCount,
+          sub_hubs: subHubs,
+          tasks,
+          by_status: byStatus,
+        },
+        children_returned: capped.length,
+        children: capped,
+      });
+    }),
+  );
+
+  // 3d. read_workspace_routing_policy
+  server.registerTool(
+    "read_workspace_routing_policy",
+    {
+      description:
+        "Read effective Remote MCP mode, project routing, registered workspaces, card numbering/governance policy, and configured SSH targets.",
+      annotations: READ_ONLY_ANNOTATIONS,
+      inputSchema: {
+        include_workspaces: z.boolean().optional().describe("Include expanded list of registered workspaces (default: true)."),
+      },
+    },
+    wrapTool("read_workspace_routing_policy", () => undefined, ({ include_workspaces }) => {
+      const targets = loadRemoteTargets(config.projectRoot, {
+        stateDir: config.stateDir,
+        targetsPath: config.remoteTargetsPath,
+      });
+      const routes = loadProjectRoutes(config.projectRoot, config.projectRoutingPath, config.stateDir);
+      const policy = loadCardPolicy(config.obsidianDir, config.projectRoutingPath, config.stateDir);
+      const workspaces = include_workspaces === false ? undefined : listRegisteredWorkspaces(workspaceOpts);
+      return jsonReply({
+        mode: auth.effectiveMode,
+        agent: auth.agentId,
+        project_routing: routes,
+        card_policy: policy,
+        ...(workspaces ? { registered_workspaces: workspaces } : {}),
+        remote_targets: Object.entries(targets.targets).map(([id, target]) => ({
+          id,
+          ssh_host: target.sshHost,
+          allowed_roots: Object.keys(target.allowedRoots),
+          queue_type: target.queueAdapter.type,
+        })),
       });
     }),
   );
@@ -1378,9 +1608,9 @@ export function registerRemoteReadOnlyTools(
         start_line: z.number().int().min(1).max(1_000_000).optional().describe("1-based starting line (default: 1)."),
         max_lines: z.number().int().min(1).max(400).optional().describe("Maximum lines to return (1..400, default: 250)."),
         view: z
-          .enum(["lines", "summary"])
+          .enum(["lines", "summary", "resume"])
           .optional()
-          .describe('Read mode: "lines" (default, backward-compatible) or "summary" (overview + recent N interaction rounds).'),
+          .describe('For takeover use "resume". Read mode: "lines" (default, backward-compatible) or "summary" (overview + recent N interaction rounds).'),
         recent_rounds: z
           .number()
           .int()
@@ -1412,6 +1642,7 @@ export function registerRemoteReadOnlyTools(
       const normalized = raw.replaceAll("\r\n", "\n");
       const lines = normalized.length === 0 ? [] : normalized.split("\n");
 
+      if (effectiveView === "resume") return jsonReply({ view: "resume", card_path: card.relativePath, ...resumeView(normalized) });
       if (effectiveView === "summary") {
         const roundsLimit = recent_rounds ?? 2;
         const includeDetails = include_details ?? true;
@@ -1452,7 +1683,7 @@ export function registerRemoteReadOnlyTools(
 
         const metaKeys = [
           "title", "status", "review_status", "project", "agent", "model", "models",
-          "effort", "parent", "derived_from", "depends_on", "updated_at",
+          "effort", "parent", "derived_from", "depends_on", "related", "cancel_reason", "updated_at",
           "handoff_pending", "staged_commands_count",
         ];
         const meta: Record<string, unknown> = {};
@@ -1647,34 +1878,7 @@ export function registerRemoteReadOnlyTools(
         }
       }
 
-      let originalTask: string | undefined;
-      let changedFiles: unknown[] | undefined;
-      if (targetTaskId) {
-        try {
-          const db = openReadOnlyDatabase(config.projectRoot, config.stateDir);
-          if (db) {
-            try {
-              const taskRow = db
-                .prepare("SELECT prompt, changed_files_json FROM tasks WHERE id = ?")
-                .get(targetTaskId) as { prompt?: string | null; changed_files_json?: string | null } | undefined;
-              if (typeof taskRow?.prompt === "string" && taskRow.prompt.length > 0) {
-                originalTask = taskRow.prompt.slice(0, 4000);
-              }
-              if (typeof taskRow?.changed_files_json === "string" && taskRow.changed_files_json.trim().length > 0) {
-                const parsedFiles = JSON.parse(taskRow.changed_files_json) as unknown;
-                if (Array.isArray(parsedFiles)) {
-                  changedFiles = parsedFiles.slice(0, 100);
-                }
-              }
-            } finally {
-              db.close();
-            }
-          }
-        } catch {
-          // DB metadata is best-effort for read_evidence.
-        }
-      }
-
+      let effectiveTaskId = targetTaskId;
       for (const file of uniqueFiles) {
         let parsed: Record<string, unknown>;
         try {
@@ -1730,13 +1934,128 @@ export function registerRemoteReadOnlyTools(
         runs.push(summary);
       }
 
+      const runJsonCount = runs.length;
+      let dbRunsAdded = 0;
+      let originalTask: string | undefined;
+      let changedFiles: unknown[] | undefined;
+      if (effectiveTaskId || (wantedRunId && /^\d+$/.test(wantedRunId))) {
+        try {
+          const db = openReadOnlyDatabase(config.projectRoot, config.stateDir);
+          if (db) {
+            try {
+              const hasTaskRuns = Boolean(
+                db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_runs'").get(),
+              );
+              if (hasTaskRuns) {
+                const runCols = new Set(
+                  (db.prepare("PRAGMA table_info(task_runs)").all() as Array<{ name: string }>).map((c) => c.name),
+                );
+                const selectCols = [
+                  "id",
+                  "task_id",
+                  "agent",
+                  runCols.has("model") ? "model" : "NULL AS model",
+                  runCols.has("effort") ? "effort" : "NULL AS effort",
+                  "status",
+                  "started_at",
+                  "finished_at",
+                  runCols.has("execution_kind") ? "execution_kind" : "NULL AS execution_kind",
+                  runCols.has("session_id") ? "session_id" : "NULL AS session_id",
+                  runCols.has("last_activity_at") ? "last_activity_at" : "NULL AS last_activity_at",
+                  runCols.has("error") ? "error" : "NULL AS error",
+                  runCols.has("agent_reply") ? "agent_reply" : "NULL AS agent_reply",
+                ].join(", ");
+
+                type TaskRunEvidenceRow = {
+                  id: number;
+                  task_id: string;
+                  agent: string;
+                  model: string | null;
+                  effort: string | null;
+                  status: string;
+                  started_at: string;
+                  finished_at: string | null;
+                  execution_kind: string | null;
+                  session_id: string | null;
+                  last_activity_at: string | null;
+                  error: string | null;
+                  agent_reply: string | null;
+                };
+
+                const dbRunRows = effectiveTaskId
+                  ? (db
+                      .prepare(`SELECT ${selectCols} FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 20`)
+                      .all(effectiveTaskId) as unknown as TaskRunEvidenceRow[])
+                  : (db
+                      .prepare(`SELECT ${selectCols} FROM task_runs WHERE id = ?`)
+                      .all(Number(wantedRunId)) as unknown as TaskRunEvidenceRow[]);
+
+                if (!effectiveTaskId && dbRunRows.length > 0) {
+                  effectiveTaskId = dbRunRows[0]!.task_id;
+                }
+
+                for (const dbRow of dbRunRows) {
+                  const idStr = String(dbRow.id);
+                  if (wantedRunId && idStr.toLowerCase() !== wantedRunId) continue;
+                  const alreadySeen = runs.some(
+                    (r) => String(r.run_id ?? "") === idStr || (r.agent === dbRow.agent && r.started_at === dbRow.started_at),
+                  );
+                  if (alreadySeen) continue;
+                  runs.push({
+                    run_id: idStr,
+                    task_id: dbRow.task_id,
+                    source: "task_runs",
+                    ...(dbRow.execution_kind ? { execution_kind: dbRow.execution_kind } : {}),
+                    agent: dbRow.agent,
+                    ...(dbRow.model ? { model: dbRow.model } : {}),
+                    ...(dbRow.effort ? { effort: dbRow.effort } : {}),
+                    state: dbRow.status,
+                    ...(dbRow.session_id ? { session_id: dbRow.session_id } : {}),
+                    started_at: dbRow.started_at,
+                    ...(dbRow.finished_at ? { finished_at: dbRow.finished_at } : {}),
+                    ...(dbRow.last_activity_at ? { last_activity_at: dbRow.last_activity_at } : {}),
+                    ...(dbRow.error ? { error: dbRow.error.slice(0, 1000) } : {}),
+                    ...(dbRow.agent_reply ? { reply_preview: dbRow.agent_reply.slice(0, 2000) } : {}),
+                  });
+                  dbRunsAdded += 1;
+                }
+              }
+
+              if (effectiveTaskId) {
+                const taskRow = db
+                  .prepare("SELECT prompt, title, changed_files_json FROM tasks WHERE id = ?")
+                  .get(effectiveTaskId) as { prompt?: string | null; title?: string | null; changed_files_json?: string | null } | undefined;
+                if (effectiveTaskId.startsWith("plan-") && (resolvedCard?.title || taskRow?.title)) {
+                  originalTask = (resolvedCard?.title || taskRow?.title || taskRow?.prompt || "").slice(0, 4000);
+                } else if (typeof taskRow?.prompt === "string" && taskRow.prompt.length > 0) {
+                  originalTask = taskRow.prompt.slice(0, 4000);
+                }
+                if (typeof taskRow?.changed_files_json === "string" && taskRow.changed_files_json.trim().length > 0) {
+                  const parsedFiles = JSON.parse(taskRow.changed_files_json) as unknown;
+                  if (Array.isArray(parsedFiles)) {
+                    changedFiles = parsedFiles.slice(0, 100);
+                  }
+                }
+              }
+            } finally {
+              db.close();
+            }
+          }
+        } catch {
+          // DB metadata is best-effort for read_evidence.
+        }
+      }
+      if (!originalTask && effectiveTaskId?.startsWith("plan-") && resolvedCard?.title) {
+        originalTask = resolvedCard.title.slice(0, 4000);
+      }
+
       // Source 2: Deck Core task log under .agentdeck/state/tasks/<task_id>.log,
       // including the run metadata header/footer even when the tail is omitted.
       let agentdeckLog: Record<string, unknown> | undefined;
       let logMetadata: AgentDeckLogMetadata | undefined;
-      if (targetTaskId && existsSync(tasksDir)) {
+      if (effectiveTaskId && existsSync(tasksDir)) {
         const realTasksDir = realpathSync(tasksDir);
-        const logCandidate = resolve(realTasksDir, `${targetTaskId}.log`);
+        const logCandidate = resolve(realTasksDir, `${effectiveTaskId}.log`);
         if (existsSync(logCandidate) && isPathWithinRoot(realTasksDir, realpathSync(logCandidate))) {
           const realLog = realpathSync(logCandidate);
           const metadata = parseAgentDeckLogMetadata(realLog);
@@ -1779,14 +2098,24 @@ export function registerRemoteReadOnlyTools(
         ? fallbackParts.join("\n")
         : undefined;
 
-      runs.sort((a, b) => Number(b.round ?? 0) - Number(a.round ?? 0));
+      runs.sort((a, b) => {
+        const ra = typeof a.round === "number" ? a.round : -1;
+        const rb = typeof b.round === "number" ? b.round : -1;
+        if (ra >= 0 && rb >= 0 && ra !== rb) return rb - ra;
+        const ta = typeof a.started_at === "string" ? Date.parse(a.started_at) || 0 : 0;
+        const tb = typeof b.started_at === "string" ? Date.parse(b.started_at) || 0 : 0;
+        if (ta !== tb) return tb - ta;
+        return Number(b.run_id ?? 0) - Number(a.run_id ?? 0);
+      });
       return jsonReply({
         task_ref: task_ref ?? null,
-        resolved_task_id: targetTaskId ?? null,
+        resolved_task_id: effectiveTaskId ?? null,
+        ...(resolvedCard?.title ? { card_title: resolvedCard.title } : {}),
         run_count: runs.length,
         runs: runs.slice(0, 10),
         evidence_sources: {
-          run_json: runs.length,
+          run_json: runJsonCount,
+          ...(dbRunsAdded > 0 ? { task_runs: dbRunsAdded } : {}),
           agentdeck_log: Boolean(agentdeckLog),
           card_evidence: Boolean(cardEvidence),
         },
@@ -1999,8 +2328,14 @@ export function registerRemoteReadOnlyTools(
     }),
   );
 
-  // 8. remote_host_telemetry
-  server.registerTool(
+  const initialTargets = loadRemoteTargets(config.projectRoot, {
+    stateDir: config.stateDir,
+    targetsPath: config.remoteTargetsPath,
+  });
+
+  if (initialTargets.configured && Object.keys(initialTargets.targets).length > 0) {
+    // 8. remote_host_telemetry (registered on demand when SSH targets are configured)
+    server.registerTool(
     "remote_host_telemetry",
     {
       description:
@@ -2334,6 +2669,7 @@ export function registerRemoteReadOnlyTools(
       return jsonReply({ root: args.root, ...payload });
     }),
   );
+  }
 
   // Phase 2 controlled write tools (only registered when mode & token scopes allow).
   if (auth.effectiveMode !== "readonly") {

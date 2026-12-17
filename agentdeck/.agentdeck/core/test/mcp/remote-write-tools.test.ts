@@ -120,6 +120,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
   let routingFile: string;
   let server: RunningRemoteMcpServer;
   let reviewToken: string;
+  let brainToken: string;
   let orchToken: string;
   let chatgptToken: string;
 
@@ -181,14 +182,21 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
             clientId: "gemini-web-alt",
             clientSecretHash: hashSecretScrypt(orchSecret),
             agentId: "gemini-web:alt",
-            scopes: ["readonly", "review", "orchestrate"],
+            scopes: ["readonly", "review", "brain", "orchestrate"],
+            redirectUris: ["https://oauth-redirect.googleusercontent.com/r/*"],
+          },
+          {
+            clientId: "gemini-web-brain",
+            clientSecretHash: hashSecretScrypt(reviewSecret),
+            agentId: "gemini-web:brain",
+            scopes: ["readonly", "review", "brain"],
             redirectUris: ["https://oauth-redirect.googleusercontent.com/r/*"],
           },
           {
             clientId: "chatgpt-web-main",
             clientSecretHash: hashSecretScrypt(chatgptSecret),
             agentId: "chatgpt-web:main",
-            scopes: ["readonly", "review", "orchestrate"],
+            scopes: ["readonly", "review", "brain", "orchestrate"],
             redirectUris: ["https://oauth-redirect.googleusercontent.com/r/*"],
           },
         ],
@@ -211,6 +219,13 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     reviewToken = await issueToken({
       baseUrl: server.baseUrl,
       clientId: "gemini-web-main",
+      clientSecret: reviewSecret,
+      redirectUri,
+      adminPassword,
+    });
+    brainToken = await issueToken({
+      baseUrl: server.baseUrl,
+      clientId: "gemini-web-brain",
       clientSecret: reviewSecret,
       redirectUri,
       adminPassword,
@@ -284,20 +299,41 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       [
         "read_context_map",
         "read_context_chunk",
-        "list_tasks",
         "read_workstate_snapshot",
+        "read_hub_overview",
+        "read_workspace_routing_policy",
         "routing_telemetry",
         "read_task_card",
         "read_evidence",
         "list_workspace_files",
         "read_workspace_file",
-        "remote_host_telemetry",
-        "remote_queue_status",
-        "remote_list_files",
-        "remote_read_or_search",
         "upsert_plan_card",
         "append_review_note",
         "handoff_to_local",
+      ],
+    );
+
+    const brainList = await rpc(server.baseUrl, brainToken, "tools/list", {});
+    const brainTools = (brainList.result?.tools ?? []) as Array<{ name: string }>;
+    assert.deepEqual(
+      brainTools.map((t) => t.name),
+      [
+        "read_context_map",
+        "read_context_chunk",
+        "read_workstate_snapshot",
+        "read_hub_overview",
+        "read_workspace_routing_policy",
+        "routing_telemetry",
+        "read_task_card",
+        "read_evidence",
+        "list_workspace_files",
+        "read_workspace_file",
+        "upsert_plan_card",
+        "append_review_note",
+        "handoff_to_local",
+        "transition_card_status",
+        "update_context_chunk",
+        "manage_shared_notes",
       ],
     );
 
@@ -312,20 +348,20 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       [
         "read_context_map",
         "read_context_chunk",
-        "list_tasks",
         "read_workstate_snapshot",
+        "read_hub_overview",
+        "read_workspace_routing_policy",
         "routing_telemetry",
         "read_task_card",
         "read_evidence",
         "list_workspace_files",
         "read_workspace_file",
-        "remote_host_telemetry",
-        "remote_queue_status",
-        "remote_list_files",
-        "remote_read_or_search",
         "upsert_plan_card",
         "append_review_note",
         "handoff_to_local",
+        "transition_card_status",
+        "update_context_chunk",
+        "manage_shared_notes",
         "delegate_task",
         "stage_command",
       ],
@@ -382,10 +418,18 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       assertCleanGeminiSchema(tool.inputSchema ?? {}, tool.name);
     }
 
-    for (const tool of orchTools.slice(13)) {
+    for (const tool of orchTools.slice(10)) {
       assert.equal(tool.annotations?.readOnlyHint, false, `${tool.name} readOnlyHint`);
       assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} destructiveHint`);
     }
+
+    // Brain token cannot call orchestrate-only stage_command or delegate_task
+    const deniedBrainStage = await callTool(server.baseUrl, brainToken, "stage_command", {
+      task_ref: "task-sl-001",
+      command: "echo hi",
+      purpose: "test",
+    });
+    assert.equal(deniedBrainStage.isError, true);
 
     // Review token calling stage_command must fail
     const denied = await callTool(server.baseUrl, reviewToken, "stage_command", {
@@ -412,6 +456,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     const linked = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       title: "结构与状态回归测试",
       goal: "保留关系、状态、进展与细节。",
+      relation_evidence: "Uses prior results",
       derived_from: [targetCode],
     });
     assert.equal(linked.isError, false, linked.text);
@@ -422,6 +467,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.ok(first.includes(wiki), first);
     const updated = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       ref: code, title: "结构与状态回归测试", goal: "更新时保留原有关系。",
+      relation_evidence: "Uses prior results",
       derived_from: [targetCode],
     });
     assert.equal(updated.isError, false, updated.text);
@@ -449,8 +495,9 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     const rendered = readFileSync(path, "utf8");
     assert.match(rendered, /^status: open$/m);
     assert.match(rendered, /data-status="open"/);
-    assert.match(rendered, /<!-- ad:status -->\r?\n> \[!ad-status\] ○ 待开始/);
-    assert.ok(rendered.includes(note), rendered);
+    assert.doesNotMatch(rendered, /<!-- ad:status -->|<!-- ad:retained -->/);
+    const unfolded = (raw: string) => raw.replace(/^> ?/gm, "");
+    assert.ok(unfolded(rendered).includes(note), rendered);
 
     const summary = await callTool(server.baseUrl, reviewToken, "read_task_card", {
       ref: code, view: "summary", recent_rounds: 1,
@@ -458,12 +505,18 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.equal(summary.isError, false, summary.text);
     const parsed = JSON.parse(summary.text);
     assert.equal(parsed.meta.status, "open");
-    assert.equal(parsed.recent_interactions.total_rounds, 2);
-    assert.ok(parsed.recent_interactions.rounds[0].content.includes(note));
+    assert.equal(parsed.recent_interactions.total_rounds, 3); // creation, relationship evidence, review
+    assert.ok(unfolded(parsed.recent_interactions.rounds[0].content).includes(note));
     assert.ok(!parsed.recent_interactions.rounds[0].content.includes("手写证据"));
     assert.equal(parsed.details.sections.length, 2);
     assert.match(parsed.details.sections[0], /^# 补充细节（约束/);
     assert.match(parsed.details.sections[1], /## 手写证据\n保留自定义细节/);
+    const compact = await callTool(server.baseUrl,reviewToken,"read_task_card",{ref:code,view:"resume"});
+    assert.equal(compact.isError,false,compact.text);
+    const takeover = JSON.parse(compact.text);
+    assert.equal(takeover.view,"resume");
+    assert.equal(takeover.code,code);
+    assert.equal(takeover.recent_interactions,undefined);
     const withoutDetails = await callTool(server.baseUrl, reviewToken, "read_task_card", {
       ref: code, view: "summary", recent_rounds: 0, include_details: false,
     });
@@ -507,6 +560,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     const dqCreate = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       title: "EX 方案评审",
       workspace: "EX",
+      user_approved: true,
       code: "ad-ex.9.1",
       goal: "评估 DQ9 量化精度与显存表现。",
     });
@@ -515,16 +569,20 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.equal(dqData.code, "ad-ex.9.1");
     assert.match(dqData.card_path, /^项目\/Example Project\/ad-ex\.9\.1_/);
 
-    // 2b. upsert_plan_card supports derived_from/depends_on/parent short codes and stays open until claimed locally
+    // 2b. upsert_plan_card supports derived_from/depends_on/parent short codes and stays open; a claim stays neutral
     const linkedCreate = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       title: "阶段二关联规划卡",
+      relation_evidence: "Uses prior results",
       derived_from: [miscData.code],
       depends_on: [dqData.code],
+      related: [miscData.code],
       goal: "验证远端建卡自动解析关联短号。",
     });
     assert.equal(linkedCreate.isError, false, linkedCreate.text);
     const linkedData = JSON.parse(linkedCreate.text) as { code: string; card_path: string };
     const linkedRawBefore = readFileSync(join(hubDir, linkedData.card_path), "utf8");
+    assert.match(linkedRawBefore, /Uses prior results/);
+    assert.match(linkedRawBefore, /^related:/m);
     assert.match(linkedRawBefore, /^status:\s*open$/m);
     assert.match(linkedRawBefore, new RegExp(`- \\*\\*依赖\\*\\*：\\[\\[${dqData.code}_`));
     assert.match(linkedRawBefore, new RegExp(`- \\*\\*延续\\*\\*：\\[\\[${miscData.code}_`));
@@ -540,9 +598,12 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       obsidianDir: hubDir,
     });
     const linkedRawAfter = readFileSync(join(hubDir, linkedData.card_path), "utf8");
-    assert.match(linkedRawAfter, /^status:\s*in_progress$/m);
-    assert.match(linkedRawAfter, /^agent:\s*codex$/m);
-    assert.match(linkedRawAfter, /`● 进行中`/);
+    // A lease is not an execution event: status, owner and card display stay unchanged.
+    assert.equal(linkedRawAfter, linkedRawBefore);
+    assert.match(linkedRawAfter, /^status:\s*open$/m);
+    assert.match(linkedRawAfter, /^agent:\s*gemini-web:main$/m);
+    assert.match(linkedRawAfter, /<b>状态<\/b> 待开始/);
+    assert.doesNotMatch(linkedRawAfter, /<!-- ad:status -->|<!-- ad:retained -->/);
 
     // 3. append_review_note preserves historical content
     const reviewRes = await callTool(server.baseUrl, reviewToken, "append_review_note", {
@@ -560,7 +621,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.doesNotMatch(cardRaw, /^### ↳ /m);
     assert.match(cardRaw, /第一条评审意见：结构清晰/);
     assert.match(cardRaw, /验证网页端定稿建卡/);
-    assert.match(cardRaw, /\[!ad-status\] ○ 待开始\n> 复核 · `✓ 已通过`/);
+    assert.doesNotMatch(cardRaw, /<!-- ad:status -->|<!-- ad:retained -->/);
     const updatedAt = /^updated_at: "?([^"\r\n]+)"?$/m.exec(cardRaw)?.[1]?.trim();
     assert.ok(updatedAt, cardRaw);
     assert.ok(cardRaw.includes(`<b>更新</b> ${formatCardMetaStamp(updatedAt)}`), cardRaw);
@@ -631,8 +692,9 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     assert.match(slPassCard, /^> \[!ad-model\] model\r?\n> `Web` · `Gemini`$/m);
     assert.doesNotMatch(slPassCard, /^### ↳ Web/m);
     assert.match(slPassCard, /验收通过，允许结案/);
-    assert.match(slPassCard, /> 复核 · ✓ 已通过/);
-    assert.match(slPassCard, /> - \*\*结案\*\* · 第 1 轮复核已通过/);
+    assert.match(slPassCard, /<!-- ad:done -->\r?\n> \[!ad-evidence\] 交付物/);
+    assert.doesNotMatch(slPassCard, /<!-- ad:status -->|<!-- ad:retained -->/);
+    assert.doesNotMatch(slPassCard, /^> \[!ad-next\]/m);
 
     // 6. delegate_task guard: workspace-write without scope is rejected; antigravity is rejected
     const noScope = await callTool(server.baseUrl, orchToken, "delegate_task", {
@@ -743,7 +805,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     );
     // 2 H2 entries total: merged plan+handoff, and review above it, separated by ---
     assert.equal(cardText.match(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/gm)?.length, 2);
-    assert.match(cardText, /<!-- ad:status -->\n> \[!ad-status\] ○ 待开始\n> 复核 · `✓ 已通过`\n<!-- \/ad:status -->/);
+    assert.doesNotMatch(cardText, /<!-- ad:status -->|<!-- ad:retained -->/);
     assert.match(cardText, /<!-- ad:interactions -->[\s\S]*?## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}[\s\S]*?\n---\n[\s\S]*?## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/);
     assert.match(cardText, /^> \[!ad-model\] model\r?\n> `Web` · `Gemini`$/m);
     assert.doesNotMatch(cardText, /^### ↳ /m);
@@ -813,16 +875,17 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     const ctrlNotices = takePendingNotices({ projectRoot: hubDir, agent: "codex" });
     assert.ok(ctrlNotices.some((n) => n.kind === "web_handoff" && n.message.includes(cardData.code)));
 
-    // Phase 2: hard validation on upsert_plan_card & handoff_to_local, and read_task_card summary mode
+    // Phase 2: streamlined validations allow short goals while hard safety boundaries still reject dead links & escaping paths
     const shortGoalRes = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
-      title: "短目标拦截测试",
+      title: "短目标放行测试",
       goal: "待定",
     });
-    assert.equal(shortGoalRes.isError, true);
+    assert.equal(shortGoalRes.isError, false, shortGoalRes.text);
 
     const deadLinkRes = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
       title: "死双链拦截测试",
       goal: "验证不存在的 derived_from 会被拒绝",
+      relation_evidence: "Uses prior results",
       derived_from: ["ad-nonexistent99"],
     });
     assert.equal(deadLinkRes.isError, true);
@@ -972,7 +1035,7 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     dbAfter.close();
     assert.equal(row?.status, "closed");
 
-    const activeList = await callTool(server.baseUrl, reviewToken, "list_tasks", { status: "active" });
+    const activeList = await callTool(server.baseUrl, reviewToken, "read_workstate_snapshot", { status: "active" });
     assert.equal(activeList.isError, false, activeList.text);
     const activeData = JSON.parse(activeList.text) as { tasks: Array<{ task_id?: string; code?: string }> };
     assert.equal(activeData.tasks.some((t) => t.task_id === syncTaskId || t.code === syncCode), false);
@@ -1096,6 +1159,38 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
     const slCardPath = (JSON.parse(slReviewRes.text) as { card_path: string }).card_path;
     const slCardText = readFileSync(join(hubDir, slCardPath), "utf8");
     assert.match(slCardText, /> \[!ad-attachment\]- 对比报告原文\r?\n> Line 1\r?\n>\r?\n> Line 2/);
+
+    // Test handoff_title/handoff_body normal Markdown + attachment_lang:"markdown" + displaced checkpoints in ad:retained + resume reading
+    const mdPlanRes = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+      ref: created.code,
+      note: "补充网页端阶段共识",
+      goal: "Verify cross-end handoff appendix and clean checkpoint retention.",
+      handoff_title: "Web 阶段接力附录",
+      handoff_body: "## 已确认事项\n\n- 保持倒序\n- 仅代码加围栏",
+      attachment_title: "Markdown 附录不套围栏",
+      attachment_body: "### 小节\n\n- 原样渲染",
+      attachment_lang: "markdown",
+      request_id: "req-handoff-md-1",
+    });
+    assert.equal(mdPlanRes.isError, false, mdPlanRes.text);
+    const mdCardText = readFileSync(join(hubDir, created.card_path), "utf8");
+    assert.match(mdCardText, /> \[!ad-handoff\]- Web 阶段接力附录\r?\n> #### 已确认事项/);
+    assert.match(mdCardText, /> \[!ad-attachment\]- Markdown 附录不套围栏\r?\n> ### 小节/);
+    assert.doesNotMatch(mdCardText, /```markdown/);
+    const timelinePart = mdCardText.split("# 进展与执行记录")[1]!.split("# 补充细节")[0]!;
+    assert.doesNotMatch(timelinePart, /Previous checkpoint/);
+    assert.doesNotMatch(mdCardText, /<!-- ad:retained -->|<!-- ad:status -->/);
+
+    const resumedRes = await callTool(server.baseUrl, reviewToken, "read_task_card", {
+      ref: created.code,
+      view: "resume",
+    });
+    assert.equal(resumedRes.isError, false, resumedRes.text);
+    const resumedJson = JSON.parse(resumedRes.text) as {
+      handoff_context?: Array<{ kind: string; title: string; content: string }>;
+    };
+    assert.ok(resumedJson.handoff_context?.some((item) => item.kind === "handoff" && item.title === "Web 阶段接力附录"));
+    assert.ok(resumedJson.handoff_context?.some((item) => item.kind === "attachment" && item.title === "Markdown 附录不套围栏"));
   });
 
   test("delegate_task resolves default model from agents.yaml and backfills single Web child onto parent card", async () => {
@@ -1170,11 +1265,13 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       const child = getTask(delData.task_id, hubDir);
       assert.equal(child.status, "completed", child.error ?? "child worker did not complete");
       assert.match(parentText, new RegExp(`<!-- ad:sub:${delData.task_id} -->`), listTaskNotices(delData.task_id, hubDir).map(n => n.message).join("\n"));
-      assert.match(parentText, /^### Subagent 1$/m);
-      assert.match(parentText, /> \[!ad-model\] 协同模型[\s\S]*`DSH` · `dsh-fixture-default` · `high`/);
-      assert.match(parentText, /> \[!ad-dispatch\]- Prompt/);
-      assert.match(parentText, /> \[!ad-reply\]- Reply/);
-      assert.match(parentText, /> \[!ad-trace\]- 过程细节/);
+      assert.match(parentText, /> \[!ad-model\] model\r?\n> `Web` · `Gemini`/);
+      assert.match(parentText, /> \[!ad-collab\]- 协作过程/);
+      assert.match(parentText, /> \*\*1\.\*\* `[^`]+` · \*\*DSH\*\* \(`dsh-fixture-default` · `high`\)/);
+      assert.match(parentText, /> > \[!ad-dispatch\]- 原始派单/);
+      assert.match(parentText, /> > \[!ad-reply\]- 真实回复/);
+      assert.match(parentText, /> > \[!ad-trace\]- 执行细节/);
+      assert.doesNotMatch(parentText, /^### Subagent 1$/m);
     } finally {
       if (prevConfig === undefined) delete process.env.AGENTDECK_AGENTS_CONFIG;
       else process.env.AGENTDECK_AGENTS_CONFIG = prevConfig;
@@ -1182,4 +1279,490 @@ describe("Deck Core Remote MCP Phase 2 controlled write tools", () => {
       else process.env.AGENTDECK_OBSIDIAN_DIR = prevObsidian;
     }
   });
+  test("planning routes reuse, ambiguous duplicates, approval and evidence", async () => {
+    const plan = (args: Record<string, unknown>) => callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+      title: "Route isolated sample", goal: "Exercise reuse decisions.", ...args,
+    });
+    const first = JSON.parse((await plan({})).text);
+    assert.ok(first.task_id);
+    assert.equal(JSON.parse((await plan({ title: "ROUTE isolated sample" })).text).task_id, first.task_id);
+    assert.equal((await plan({ parent: first.code })).isError, true);
+    assert.equal((await plan({ related: [first.code] })).isError, true);
+    assert.equal((await plan({ ref: first.code, related: [first.code], relation_evidence: "self" })).isError, true);
+    // Fuzzy substring title no longer blocks new card creation, and relation_evidence is optional
+    const similarOk = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+      title: "Route isolated sample follow-up",
+      related: [first.code],
+      request_id: "route-similar-ok",
+    });
+    assert.equal(similarOk.isError, false, similarOk.text);
+    const similarCard = readFileSync(join(hubDir, JSON.parse(similarOk.text).card_path), "utf8");
+    assert.match(similarCard, new RegExp(`Relations ${first.code}`));
+    const next = { new_deliverable: true, request_id: "route-independent" };
+    const second = JSON.parse((await plan(next)).text);
+    assert.ok(second.task_id && second.task_id !== first.task_id);
+    assert.equal(JSON.parse((await plan(next)).text).task_id, second.task_id);
+    assert.equal((await plan({})).isError, true);
+  });
+
+  test("coordinator plan writes use their own lifecycle and reject remote worker or command binding", async () => {
+    const create = () => callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+      workspace: "EX", title: "Coordinator branch", user_approved: true, ad_type: "sub_hub", goal: "Coordinate child planning.",
+      notes: "Preserve this conclusion.", request_id: "coord-plan",
+    });
+    const created = await create();
+    assert.equal(created.isError, false, created.text);
+    const hub = JSON.parse(created.text);
+    assert.equal(hub.ad_type, "sub_hub");
+    assert.equal(hub.status, "active");
+    assert.equal(JSON.parse((await create()).text).action, "deduplicated");
+    const archived = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", { ref: hub.code, status: "archived" });
+    assert.equal(archived.isError, false, archived.text);
+    assert.equal(JSON.parse(archived.text).status, "archived");
+    for (const [suffix, explicit] of [[".2", false], [".3", true]] as const) {
+      const result = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+        title: "Numbered child " + suffix, goal: "Verify independent card ancestry.",
+        code: hub.code + suffix, ...(explicit ? { parent: hub.code } : {}),
+        ...(explicit ? {} : { workspace: "EX" }),
+      });
+      assert.equal(result.isError, false, result.text);
+      const body = readFileSync(join(hubDir, JSON.parse(result.text).card_path), "utf8");
+      assert.ok(body.split("\n").some(line => line.startsWith("parent:") && line.includes(hub.code)), body.slice(0, 400));
+      if (explicit) {
+        assert.match(body, /^workspace:\s*\S+/m);
+      }
+    }
+    const note = readFileSync(join(hubDir, hub.card_path), "utf8");
+    assert.match(note, /<!-- ad:hub-notes -->[\s\S]*Preserve this conclusion\./);
+    assert.doesNotMatch(note, /ad:hub-stats|ad-hub-archive/);
+    for (const [name, params] of [
+      ["delegate_task", { agent: "codex", task: "Verify the coordinator binding.", workspace: "EX", parent: hub.code, no_card: true }],
+      ["stage_command", { task_ref: hub.task_id, command: "echo check", purpose: "Verify the command guard." }],
+      ["append_review_note", { ref: hub.code, kind: "acceptance", note: "Check guard", review_status: "passed", target_status: "closed" }],
+    ] as const) {
+      const refused = await callTool(server.baseUrl, orchToken, name, params);
+      assert.equal(refused.isError, true, refused.text);
+      assert.match(refused.text, /Coordinator card/);
+    }
+  });
+
+  test("brain mode: transition_card_status, re-parent, task->sub_hub upgrade, handoff overwrite/withdraw, update_context_chunk, manage_shared_notes", async () => {
+    // 1. Create parent sub_hub and child execution card
+    const hubA = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      workspace: "EX",
+      ad_type: "sub_hub",
+      title: "Brain Coordinator A",
+      goal: "Coordinate A.",
+      request_id: "brain-hub-a",
+    })).text) as { code: string; task_id: string };
+    const hubB = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      workspace: "EX",
+      ad_type: "sub_hub",
+      title: "Brain Coordinator B",
+      goal: "Coordinate B.",
+      request_id: "brain-hub-b",
+    })).text) as { code: string; task_id: string };
+
+    const childRes = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      parent: hubA.code,
+      title: "Brain Child Task",
+      goal: "Exercise transition and reparent.",
+      request_id: "brain-child-1",
+    });
+    assert.equal(childRes.isError, false, childRes.text);
+    const child = JSON.parse(childRes.text) as { code: string; task_id: string; card_path: string };
+
+    // 2. transition_card_status: close then reopen, plus sub_hub archive/active, plus running-task guard
+    const closeRes = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: child.code,
+      target_status: "closed",
+      reason: "Completed scope directly.",
+    });
+    assert.equal(closeRes.isError, false, closeRes.text);
+    assert.equal(JSON.parse(closeRes.text).status, "closed");
+    assert.match(readFileSync(join(hubDir, child.card_path), "utf8"), /状态流转.*open.*closed.*Completed scope directly/);
+
+    const reopenRes = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: child.code,
+      target_status: "open",
+      reason: "Reopened for follow-up tweak.",
+    });
+    assert.equal(reopenRes.isError, false, reopenRes.text);
+    assert.equal(JSON.parse(reopenRes.text).status, "open");
+    assert.match(readFileSync(join(hubDir, child.card_path), "utf8"), /^status:\s*open$/m);
+
+    // Running-task guard blocks non-forced transition when a worker run is active, allows force=true
+    const dbRun = openDatabase(hubDir);
+    dbRun.prepare("UPDATE tasks SET status = 'running' WHERE id = ?").run(child.task_id);
+    dbRun.prepare(
+      "INSERT INTO task_runs (task_id, agent, status, started_at) VALUES (?, 'codex', 'running', ?)",
+    ).run(child.task_id, new Date().toISOString());
+    dbRun.close();
+    const blockedTrans = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: child.code,
+      target_status: "deferred",
+      reason: "Try pause",
+    });
+    assert.equal(blockedTrans.isError, true);
+    const forcedTrans = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: child.code,
+      target_status: "deferred",
+      reason: "Force pause",
+      force: true,
+    });
+    assert.equal(forcedTrans.isError, false, forcedTrans.text);
+    assert.equal(JSON.parse(forcedTrans.text).status, "deferred");
+    const dbDoneRun = openDatabase(hubDir);
+    dbDoneRun.prepare("UPDATE task_runs SET status = 'completed' WHERE task_id = ?").run(child.task_id);
+    dbDoneRun.close();
+
+    const hubArchive = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: hubB.code,
+      target_status: "archived",
+      reason: "Archive check",
+    });
+    assert.equal(hubArchive.isError, false, hubArchive.text);
+    assert.equal(JSON.parse(hubArchive.text).status, "archived");
+    const hubReactivate = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: hubB.code,
+      target_status: "active",
+      reason: "Reactivate for child attach",
+    });
+    assert.equal(hubReactivate.isError, false, hubReactivate.text);
+
+    // 3. Re-parent existing card from hubA -> hubB (and reject reviewToken without brain scope or self-parent)
+    const reviewReparentDenied = await callTool(server.baseUrl, reviewToken, "upsert_plan_card", {
+      ref: child.code,
+      parent: hubB.code,
+    });
+    assert.equal(reviewReparentDenied.isError, true);
+
+    const selfParentDenied = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      ref: child.code,
+      parent: child.code,
+    });
+    assert.equal(selfParentDenied.isError, true);
+
+    const reparentOk = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      ref: child.code,
+      parent: hubB.code,
+      request_id: "brain-reparent-b",
+    });
+    assert.equal(reparentOk.isError, false, reparentOk.text);
+    assert.match(readFileSync(join(hubDir, child.card_path), "utf8"), new RegExp(`^parent:\\s*${hubB.code}$`, "m"));
+
+    // 4. Upgrade execution task -> sub_hub preserves history & rejects task-parent inheritance
+    const taskParent = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      workspace: "EX",
+      title: "Execution Task Parent",
+      goal: "Top task.",
+      request_id: "brain-task-parent",
+    })).text) as { code: string };
+    const taskChild = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      parent: taskParent.code,
+      title: "Execution Task Child",
+      goal: "Nested under execution task.",
+      request_id: "brain-task-child",
+    })).text) as { code: string };
+    const badUpgradeRes = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      ref: taskChild.code,
+      ad_type: "sub_hub",
+    });
+    assert.equal(badUpgradeRes.isError, true);
+
+    const upgradeRes = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      ref: child.code,
+      ad_type: "sub_hub",
+      notes: "Upgraded to coordinator.",
+    });
+    assert.equal(upgradeRes.isError, false, upgradeRes.text);
+    const upgradeJson = JSON.parse(upgradeRes.text);
+    assert.equal(upgradeJson.action, "upgraded");
+    assert.equal(upgradeJson.ad_type, "sub_hub");
+    const upgradedMd = readFileSync(join(hubDir, child.card_path), "utf8");
+    assert.match(upgradedMd, /^ad_type:\s*"?sub_hub"?$/m);
+    assert.match(upgradedMd, /<!-- ad:hub-notes -->/);
+    assert.match(upgradedMd, /<!-- ad:interactions -->/);
+
+    // 5. handoff_to_local overwrite and withdraw unconsumed notice
+    const hoCard = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      workspace: "EX",
+      title: "Handoff Mutable Card",
+      goal: "Test handoff overwrite and withdraw.",
+      request_id: "brain-ho-card",
+    })).text) as { code: string; card_path: string };
+
+    const firstHo = await callTool(server.baseUrl, brainToken, "handoff_to_local", {
+      ref: hoCard.code,
+      summary: "Initial handoff instructions to be replaced.",
+      request_id: "ho-1",
+    });
+    assert.equal(firstHo.isError, false, firstHo.text);
+    const firstNoticeId = JSON.parse(firstHo.text).notice_id as number;
+
+    const overwriteHo = await callTool(server.baseUrl, brainToken, "handoff_to_local", {
+      ref: hoCard.code,
+      action: "overwrite",
+      summary: "Updated handoff instructions after planning review.",
+      request_id: "ho-2",
+    });
+    assert.equal(overwriteHo.isError, false, overwriteHo.text);
+    const overwriteJson = JSON.parse(overwriteHo.text) as { action: string; superseded_notice_ids: number[]; notice_id: number };
+    assert.equal(overwriteJson.action, "overwritten");
+    assert.ok(overwriteJson.superseded_notice_ids.includes(firstNoticeId));
+    assert.notEqual(overwriteJson.notice_id, firstNoticeId);
+
+    const withdrawHo = await callTool(server.baseUrl, brainToken, "handoff_to_local", {
+      ref: hoCard.code,
+      action: "withdraw",
+      summary: "Cancel pending local handoff.",
+      request_id: "ho-3",
+    });
+    assert.equal(withdrawHo.isError, false, withdrawHo.text);
+    const withdrawJson = JSON.parse(withdrawHo.text) as { action: string; withdrawn_notice_ids: number[] };
+    assert.equal(withdrawJson.action, "withdrawn");
+    assert.ok(withdrawJson.withdrawn_notice_ids.includes(overwriteJson.notice_id));
+    assert.equal(/^handoff_pending:/m.test(readFileSync(join(hubDir, hoCard.card_path), "utf8")), false);
+
+    // Retry with same request_id deduplicates, whereas new request_id fails when already withdrawn
+    const withdrawRetry = await callTool(server.baseUrl, brainToken, "handoff_to_local", {
+      ref: hoCard.code,
+      action: "withdraw",
+      request_id: "ho-3",
+    });
+    assert.equal(withdrawRetry.isError, false, withdrawRetry.text);
+    assert.equal(JSON.parse(withdrawRetry.text).action, "deduplicated");
+
+    const withdrawAgain = await callTool(server.baseUrl, brainToken, "handoff_to_local", {
+      ref: hoCard.code,
+      action: "withdraw",
+      request_id: "ho-4",
+    });
+    assert.equal(withdrawAgain.isError, true);
+
+    // 6. update_context_chunk & manage_shared_notes
+    const chunkRes = await callTool(server.baseUrl, brainToken, "update_context_chunk", {
+      id: "decisions",
+      title: "Project Decisions",
+      read_when: "Making architecture choices.",
+      content: "# Project Decisions\n\n- Recorded from brain mode.\n",
+    });
+    assert.equal(chunkRes.isError, false, chunkRes.text);
+    assert.equal(JSON.parse(chunkRes.text).map_refreshed, true);
+    assert.match(readFileSync(join(hubDir, ".agentdeck/state/context/decisions.md"), "utf8"), /Recorded from brain mode/);
+    assert.match(readFileSync(join(hubDir, ".agentdeck/state/context/MAP.md"), "utf8"), /decisions\.md/);
+
+    const docsChunkDenied = await callTool(server.baseUrl, brainToken, "update_context_chunk", {
+      id: "decisions",
+      content: "no",
+      workspace: "AgentDeck-Docs",
+    });
+    assert.equal(docsChunkDenied.isError, true);
+
+    const appendNoteRes = await callTool(server.baseUrl, brainToken, "manage_shared_notes", {
+      action: "append",
+      text: "Brain mode shared decision note",
+    });
+    assert.equal(appendNoteRes.isError, false, appendNoteRes.text);
+    const readNotesRes = await callTool(server.baseUrl, brainToken, "manage_shared_notes", {
+      action: "read",
+    });
+    assert.equal(readNotesRes.isError, false, readNotesRes.text);
+    assert.match(JSON.parse(readNotesRes.text).notes, /Brain mode shared decision note/);
+  });
+
+  test("Phase 4B: 6-state transition_card_status flags & Markdown SSoT overrides drifted SQLite", async () => {
+    const created = JSON.parse((await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+      workspace: "EX",
+      title: "6-State Flags & SSoT Card",
+      goal: "Verify narrowed 6 states, flags, and Markdown SSoT.",
+      request_id: "p4b-card-1",
+    })).text) as { code: string; task_id: string; card_path: string };
+
+    // Legacy status names rejected as primary target_status
+    for (const legacyStatus of ["blocked", "async"]) {
+      const rejected = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+        ref: created.code,
+        target_status: legacyStatus,
+        reason: "Legacy target should be rejected",
+      });
+      assert.equal(rejected.isError, true, `expected ${legacyStatus} to be rejected`);
+    }
+
+    // Set in_progress with independent alert/async flags
+    const flagged = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: created.code,
+      target_status: "in_progress",
+      blocked: true,
+      async: true,
+      needs_decision: true,
+      reason: "Waiting on external decision",
+    });
+    assert.equal(flagged.isError, false, flagged.text);
+    const flaggedJson = JSON.parse(flagged.text) as { status: string; blocked?: boolean; async?: boolean; needs_decision?: boolean };
+    assert.equal(flaggedJson.status, "in_progress");
+    assert.equal(flaggedJson.blocked, true);
+    assert.equal(flaggedJson.async, true);
+    assert.equal(flaggedJson.needs_decision, true);
+
+    const snapFlagged = JSON.parse((await callTool(server.baseUrl, brainToken, "read_workstate_snapshot", {
+      status: "all",
+    })).text) as {
+      alerts: Array<{ code?: string; status: string; blocked?: boolean }>;
+      tasks: Array<{ code?: string; status: string; blocked?: boolean; async?: boolean; needs_decision?: boolean }>;
+    };
+    const snapTask = snapFlagged.tasks.find((item) => item.code === created.code);
+    assert.equal(snapTask?.status, "in_progress");
+    assert.equal(snapTask?.blocked, true);
+    assert.equal(snapTask?.async, true);
+    assert.equal(snapTask?.needs_decision, true);
+    assert.ok(snapFlagged.alerts.some((item) => item.code === created.code && item.blocked === true));
+
+    // Toggle blocked=false while keeping in_progress
+    const clearedBlocked = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: created.code,
+      target_status: "in_progress",
+      blocked: false,
+      reason: "Blocker resolved",
+    });
+    assert.equal(clearedBlocked.isError, false, clearedBlocked.text);
+    const clearedJson = JSON.parse(clearedBlocked.text) as { action: string; blocked?: boolean; async?: boolean };
+    assert.equal(clearedJson.action, "transitioned");
+    assert.equal(clearedJson.blocked, undefined);
+    assert.equal(clearedJson.async, true);
+    const cardMdAfterClear = readFileSync(join(hubDir, created.card_path), "utf8");
+    assert.equal(/^blocked:/m.test(cardMdAfterClear), false);
+    assert.match(cardMdAfterClear, /^async:\s*true$/m);
+
+    // Standalone needs_decision=true appears in alerts even without blocked/orphaned
+    const decisionOnly = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: created.code,
+      target_status: "in_progress",
+      async: false,
+      needs_decision: true,
+      reason: "Needs human decision",
+    });
+    assert.equal(decisionOnly.isError, false, decisionOnly.text);
+    const snapDecision = JSON.parse((await callTool(server.baseUrl, brainToken, "read_workstate_snapshot", {
+      status: "all",
+    })).text) as {
+      alerts: Array<{ code?: string; needs_decision?: boolean; reason: string }>;
+    };
+    assert.ok(snapDecision.alerts.some((item) => item.code === created.code && item.needs_decision === true));
+
+    // Ordinary in_progress (no active worker_pid or task_runs) transitions to deferred without force=true and clears transient flags
+    const deferred = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+      ref: created.code,
+      target_status: "deferred",
+      reason: "Defer work",
+    });
+    assert.equal(deferred.isError, false, deferred.text);
+    const deferredMd = readFileSync(join(hubDir, created.card_path), "utf8");
+    assert.equal(/^(?:blocked|async|needs_decision):/m.test(deferredMd), false);
+
+    // Markdown SSoT overrides SQLite even when source === "agentdeck"
+    const ssotCardPath = join(hubDir, created.card_path);
+    const updatedMd = readFileSync(ssotCardPath, "utf8")
+      .replace(/^source:\s*.*$/m, "source: agentdeck")
+      .replace(/^status:\s*.*$/m, "status: completed");
+    writeFileSync(ssotCardPath, updatedMd, "utf8");
+    const dbDrift = openDatabase(hubDir);
+    try {
+      dbDrift.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(created.task_id);
+    } finally {
+      dbDrift.close();
+    }
+    const snapSsot = JSON.parse((await callTool(server.baseUrl, brainToken, "read_workstate_snapshot", {
+      status: "all",
+    })).text) as {
+      tasks: Array<{ code?: string; status: string }>;
+    };
+    assert.equal(snapSsot.tasks.find((item) => item.code === created.code)?.status, "completed");
+  });
+
+  test("AgentDeck-OSS workspace routing preserves OSS directory and transition_card_status links review_status, ad:context, ad:lifecycle, and staged_commands", async () => {
+    const origRouting = readFileSync(routingFile, "utf8");
+    const ossDir = join(rootDir, "OSS-Repo");
+    mkdirSync(ossDir, { recursive: true });
+    try {
+      const parsedRouting = JSON.parse(origRouting) as Record<string, unknown>;
+      writeFileSync(
+        routingFile,
+        JSON.stringify({
+          ...parsedRouting,
+          roots: {
+            ...(parsedRouting.roots as Record<string, string>),
+            AgentDeck: hubDir,
+            "AgentDeck-OSS": ossDir,
+          },
+          aliases: {
+            ...(parsedRouting.aliases as Record<string, string>),
+            "AgentDeck-OSS": "AgentDeck",
+          },
+          codes: {
+            ...(parsedRouting.codes as Record<string, string>),
+            AgentDeck: "dk",
+          },
+        }),
+        "utf8",
+      );
+
+      const ossRes = await callTool(server.baseUrl, brainToken, "upsert_plan_card", {
+        title: "OSS Routing Verification Card",
+        workspace: "AgentDeck-OSS",
+        goal: "Verify OSS workspace stays isolated from live hub.",
+        request_id: "oss-routing-1",
+      });
+      assert.equal(ossRes.isError, false, ossRes.text);
+      const ossCard = JSON.parse(ossRes.text) as { code: string; task_id: string; project: string; card_path: string };
+      assert.equal(ossCard.project, "AgentDeck");
+      const ossMd = readFileSync(join(hubDir, ossCard.card_path), "utf8");
+      const normOss = ossDir.replaceAll("\\", "/").toLowerCase();
+      assert.ok(ossMd.toLowerCase().includes(`workspace: ${normOss}`), `Expected OSS workspace in card: ${ossMd}`);
+
+      const db = openDatabase(hubDir);
+      try {
+        db.prepare(`
+          INSERT INTO staged_commands (id, task_id, command, cwd, env_json, purpose, prerequisites_json, status, created_at, updated_at)
+          VALUES ('cmd-oss-1', ?, 'echo hi', ?, '{}', 'Close test', '[]', 'staged', ?, ?)
+        `).run(ossCard.task_id, ossDir, new Date().toISOString(), new Date().toISOString());
+      } finally {
+        db.close();
+      }
+
+      const closeRes = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+        ref: ossCard.code,
+        target_status: "closed",
+        reason: "Verified and accepted",
+      });
+      assert.equal(closeRes.isError, false, closeRes.text);
+      const closedMd = readFileSync(join(hubDir, ossCard.card_path), "utf8");
+      assert.match(closedMd, /^review_status:\s*passed$/m);
+      assert.match(closedMd, /状态 `closed`/);
+      assert.match(closedMd, /<!-- ad:lifecycle -->[\s\S]*Lifecycle open\/pending → closed\/passed/);
+
+      const dbCheck = openDatabase(hubDir);
+      try {
+        const cmd = dbCheck.prepare("SELECT status, revision FROM staged_commands WHERE id = 'cmd-oss-1'").get() as { status: string; revision: number };
+        assert.equal(cmd.status, "cancelled");
+        assert.equal(cmd.revision, 1);
+      } finally {
+        dbCheck.close();
+      }
+
+      const reopenRes = await callTool(server.baseUrl, brainToken, "transition_card_status", {
+        ref: ossCard.code,
+        target_status: "open",
+        reason: "Reopen check",
+      });
+      assert.equal(reopenRes.isError, false, reopenRes.text);
+      const reopenedMd = readFileSync(join(hubDir, ossCard.card_path), "utf8");
+      assert.match(reopenedMd, /^review_status:\s*pending$/m);
+      assert.match(reopenedMd, /状态 `open`/);
+      assert.match(reopenedMd, /Lifecycle closed\/passed → open\/pending/);
+    } finally {
+      writeFileSync(routingFile, origRouting, "utf8");
+    }
+  });
+
 });

@@ -5,7 +5,11 @@ description: Daily card, lease, dispatch, and command-staging workflow for Agent
 
 # AgentDeck daily playbook
 
-Run these commands from the AgentDeck project root. Use the workspace path for source code and deliverables. See [workflow](./AGENTDECK-WORKFLOW.md) for hub and vault overrides, status, and Hop-1. See [dispatch](./SUBAGENT-DISPATCH.md) for Hop-2.
+Run from the hub. Keep outputs in the workspace. See [workflow](./AGENTDECK-WORKFLOW.md) for fields and examples, [dispatch](./SUBAGENT-DISPATCH.md) for Hop-2.
+
+## Numbered card ancestry
+
+For approved cards use `--parent` for known ancestry, including with `--code`. A project hub keeps it at project level. Otherwise a dotted code uses its nearest same-project sub-hub prefix (whole segments, archived included), falling back to project level. Verify ancestry. Never infer a parent from the title, automatically reparent reused cards, or treat card ancestry as worker authorization.
 
 ## Deck Core CLI
 
@@ -13,20 +17,22 @@ Run these commands from the AgentDeck project root. Use the workspace path for s
 
 | Command | Use |
 |---|---|
-| `deck init --lang en` or `deck init --lang zh` | Set up the vault and agent integrations. |
-| `deck agents --agent <name>` | Look up configured models, tiers, and capabilities. |
-| `deck tasks status <ref>` | Inspect a delegated task. |
-| `deck tasks delegate <agent> <prompt> [--scope <paths>]` | Start a delegated task. |
-| `deck tasks reassign <ref> [agent]` | Continue the task with an available agent. |
-| `deck tasks rebuild-notes --task <ref>` | Refresh a task's vault mirror. |
-| `deck command stage --task <id> --file <json>` | Stage a command from a JSON request. |
-| `deck audit-untracked` / `deck audit-privacy --scope git` | Inspect work coverage and scan for private material. |
-| `deck rollback <ref> --dry-run` | Preview restoration from a rollback anchor. |
-| `deck telemetry` | Inspect routing evidence. |
-| `deck project init <name> [--code <code>] [--workspace <dir>] [--goal <text>]` | Initialize a project hub card and routing (no separate `.0`/`.1` init task). |
-| `deck workbench refresh` | Rebuild workbench summaries. |
+| `deck init --lang en` or `deck init --lang zh` | Local vault. Add --client to connect. |
+| `deck agents --agent <name>` | Models, tiers, capabilities |
+| `deck tasks history <ref> --search <text>` | Add --artifacts for outputs. |
+| `deck tasks resume <ref>` | Read only. Work adds --start, transfer --takeover, pending review --review. See workflow. |
+| `deck tasks status <ref>` | Inspect a delegated task |
+| `deck tasks delegate <agent> <prompt> [--scope <paths>]` | Start a delegated task |
+| `deck tasks reassign <ref> [agent]` | Change agent |
+| `deck tasks rebuild-notes --task <ref>` | Refresh mirror |
+| `deck command stage --task <id> --file <json>` | Stage a JSON request |
+| `deck audit-untracked` / `deck audit-privacy --scope git` | Coverage and privacy |
+| `deck rollback <ref> --dry-run` | Preview rollback |
+| `deck telemetry` | Routing evidence |
+| `deck project init <name> [--code <code>] [--workspace <dir>] [--goal <text>]` | Create hub and routing |
+| `deck workbench refresh` | Rebuild workbench summaries |
 
-The adapter registry is `agents.yaml`. Put local overrides in `agents.local.yaml` and use `deck agents` to inspect the effective registry.
+Override adapters via agents.local.yaml.
 
 ## Python card and dispatch CLI
 
@@ -34,15 +40,18 @@ Prefix each operation below with `python -B -X utf8 .agentdeck/agent_dispatch.py
 
 | Operation | Use |
 |---|---|
-| `init --workspace <dir> --title <title> --status <status>` | Create a card. |
-| `handoff --task-dir <ref> --status <status> [--code <num>]` | Update the card, record a checkpoint, and optionally finalize a hash code to a numbered code. |
-| `subagent --task-dir <ref> --child-task-id <id>` | Attach a delegated run to its master card. |
-| `stage --task-dir <ref> --command <cmd> --purpose <reason>` | Stage a command for a card. |
-| `list --status <status>` | List cards filtered by state. |
-| `status --task-dir <ref>` | Inspect the latest dispatch. |
+| `init --workspace <dir> --title <title> --status <status>` | Search and reuse or create |
+| `handoff --task-dir <ref> --status <status> [--code <num>]` | Use --handoff-file for deltas. |
+| `subagent --task-dir <ref> --child-task-id <id>` | Attach worker run |
+| `stage --task-dir <ref> --command <cmd> --purpose <reason>` | Stage command |
+| `list --status <status>` | Filter cards |
+| `status --task-dir <ref>` | Inspect the latest dispatch |
 
-## Day-to-day operation
 
-- Reuse an eligible card or create one for non-trivial work. The state directory's `card-policy.json` controls the card gate and `numbering`. Call `claim` with an active `taskRef` or `taskId`, narrow paths, and intent. Keep the lease alive with `heartbeat` and finish with `release`.
-- Stage external or heavy commands via MCP `stage_command`, Python `agent_dispatch.py stage`, or Node `deck command stage`. Record the command, purpose, working directory, and prerequisites. Use MCP or the Node JSON request for environment overrides. Record results after verified execution.
-- In Remote MCP, start a fresh session with `read_workstate_snapshot`. Use the read-only `AgentDeck-Docs` workspace to open the instructions, workflow, dispatch spec, and `SKILL.md`. Use `handoff_to_local` for interactive handoff and `delegate_task` with `orchestrate` access for headless execution.
+## Operation
+
+Skip Q&A and small one-offs. For resumable work search once, reuse via --ref, ask on ambiguity. Use --intent correction to reopen or new for independent work. Never auto-merge. Only pass --user-approved for hubs, hierarchy or renumbering with explicit approval. Record relationship evidence and cancellation reasons.
+
+Claim narrow paths with taskRef/taskId, sessionId and intent. Leases never start work. Use `execution --event start|activity|finish`. Handoff with --run-id and matching identity/session. Dispatch needs --execution-kind. Idle expiry 15 min, tool heartbeat 5 min. Stage/verify. Remote starts with read_workstate_snapshot.
+
+Send id, summary and deltas. Use `handoff_title`/`handoff_body` (or `--handoff-title`/`--handoff-body-file`) for Markdown context; fence code only. Omit `--user-instruction` and JSON `user_instructions` on local turns unless the user explicitly requests verbatim archival. Keep dispatch, follow-ups, worker exchanges and handoffs. Never invent replies. Deliver completed, review pending.

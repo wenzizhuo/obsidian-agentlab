@@ -23,7 +23,8 @@ const RATE_LIMIT_LOCK_MS = 5 * 60 * 1000;
 const MODE_RANK: Record<RemoteMcpMode, number> = {
   readonly: 1,
   review: 2,
-  orchestrate: 3,
+  brain: 3,
+  orchestrate: 4,
 };
 
 export interface OAuthAuthContext {
@@ -206,7 +207,7 @@ function parseScopesParam(rawScope: string | null, clientScopes: readonly Remote
   if (requested.length === 0) return [...clientScopes];
   const valid: RemoteMcpMode[] = [];
   for (const item of requested) {
-    if (item !== "readonly" && item !== "review" && item !== "orchestrate") {
+    if (item !== "readonly" && item !== "review" && item !== "brain" && item !== "orchestrate") {
       return null;
     }
     if (!clientScopes.includes(item)) {
@@ -281,7 +282,7 @@ export class RemoteOAuthService {
       resource: `${origin}/mcp`,
       authorization_servers: [origin],
       bearer_methods_supported: ["header"],
-      scopes_supported: ["readonly", "review", "orchestrate"],
+      scopes_supported: ["readonly", "review", "brain", "orchestrate"],
     };
   }
 
@@ -295,7 +296,7 @@ export class RemoteOAuthService {
       grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256"],
       token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
-      scopes_supported: ["readonly", "review", "orchestrate"],
+      scopes_supported: ["readonly", "review", "brain", "orchestrate"],
     };
   }
 
@@ -360,7 +361,7 @@ export class RemoteOAuthService {
       }
       const rawScopes = JSON.parse(row.scopes_json) as unknown;
       const scopes = Array.isArray(rawScopes)
-        ? rawScopes.filter((s): s is RemoteMcpMode => s === "readonly" || s === "review" || s === "orchestrate")
+        ? rawScopes.filter((s): s is RemoteMcpMode => s === "readonly" || s === "review" || s === "brain" || s === "orchestrate")
         : [];
       if (scopes.length === 0) {
         return {

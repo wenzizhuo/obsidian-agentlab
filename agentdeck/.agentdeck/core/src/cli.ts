@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { diagnostics } from "./core/installation.js";
 import { isDeckLang, resolveDeckLang } from "./core/i18n.js";
 
 import { auditUntrackedChanges, formatAuditUntrackedReport } from "./core/audit.js";
@@ -11,14 +12,18 @@ import {
   formatTelemetryTable,
 } from "./core/telemetry.js";
 import { ensureGraphConfig } from "./core/graph.js";
-import { initProject } from "./core/project-init.js";
+import { initProject, upsertSubHub } from "./core/project-init.js";
+import { SUB_HUB_STATUSES, type SubHubStatus } from "./core/status-contract.js";
 import { refreshWorkbench } from "./core/workbench.js";
 import { formatPrivacyAuditReport, runPrivacyAudit } from "./core/privacy-audit.js";
+import { runtimeIssues } from "./core/tasks.js";
 import { runCommandCli } from "./cli/command-cli.js";
 import { relativeContextPath } from "./core/context.js";
-import { rebuildObsidianTaskNotes, syncObsidianTaskNote } from "./core/task-notes.js";
+import { rebuildObsidianTaskNotes, rebuildTaskIndexFromCards, syncObsidianTaskNote } from "./core/task-notes.js";
 import { getAgentAdapter } from "./adapters/adapter.js";
 import { delegateTask, getTask, reassignTask } from "./core/tasks.js";
+import { taskHistory } from "./core/history.js";
+import { resumeTask } from "./core/resume.js";
 import { taskVault } from "./core/task-codes.js";
 import {
   cancelLaterEntry,
@@ -34,7 +39,8 @@ import { runAgent } from "./core/runner.js";
 import { packageRoot, setupProject } from "./core/setup.js";
 import { uninstallProject } from "./core/uninstall.js";
 import { randomBytes, randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { DEFAULT_DASHBOARD_PORT, startDashboard } from "./dashboard/server.js";
@@ -48,35 +54,41 @@ function usage(): string {
     "Deck Core",
     "",
     "Usage:",
-    "  agentdeck init [--lang <en|zh>] [--no-global] [--project-root <dir>] [--workspace <dir>] [--state-dir <dir>]",
+    "  agentdeck init [--lang <en|zh>] [--client codex|claude|antigravity] [--global|--no-global] [--project-root <dir>] [--workspace <dir>] [--state-dir <dir>]",
     "  agentdeck mcp [--project-root <dir>] [--workspace <dir>] [--state-dir <dir>]",
     "  agentdeck remote-mcp [--host <ip>] [--port <n>] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--log-file <file>] [--pid-file <file>] [--config <file>]",
     "  agentdeck remote-oauth init-admin [--password <pw> | --password-env <VAR> | --generate] [--write] [--config <file>] [--project-root <dir>] [--state-dir <dir>]",
-    "  agentdeck remote-oauth add-client --client-id <id> --agent-id <agent> [--scopes readonly,review] [--redirect-uri <uri> ...] [--clients-file <file>] [--project-root <dir>] [--state-dir <dir>]",
+    "  agentdeck remote-oauth add-client --client-id <id> --agent-id <agent> [--scopes readonly,review,brain,orchestrate] [--redirect-uri <uri> ...] [--clients-file <file>] [--project-root <dir>] [--state-dir <dir>]",
     "  agentdeck dashboard [--port <n>] [--project-root <dir>] [--open]",
     "  agentdeck run <agent> <prompt> [--workspace <dir>] [--project-root <dir>]",
     "  agentdeck command <stage|list|update> ...",
+    "  agentdeck tasks history <ref> [--search <text>] [--artifacts]",
+    "  agentdeck tasks resume <id|code|card> [--start [--review] [--takeover] [--agent <agent>] [--session-id <id>] [--model <model>] [--effort <effort>]] [--project-root <dir>] [--obsidian-dir <dir>]",
     "  agentdeck tasks status <id|code|card> [--project-root <dir>] [--obsidian-dir <dir>]",
-    "  agentdeck tasks delegate <agent> <prompt> [--scope <path,glob,...>] [--model <id>] [--override-allowance <reason>] [--parent <id|code|card>] [--code .0|ad-ex.1] [--project <name>] [--workspace <dir>] [--project-root <dir>] [--obsidian-dir <dir>]",
+    "  agentdeck tasks audit [--project-root <dir>]",
+    "  agentdeck tasks delegate <agent> <prompt> [--tier <fast|balanced|strong|auto|default>] [--request-id <key>] [--scope <path,glob,...>] [--model <id>] [--override-allowance <reason>] [--parent <id|code|card>] [--no-card|--standalone-card] [--code .0|ad-ex.1] [--project <name>] [--workspace <dir>] [--project-root <dir>] [--obsidian-dir <dir>]",
     "  agentdeck tasks reassign <id|code|card> [<agent>] [--model <id>] [--override-allowance <reason>] [--project-root <dir>] [--obsidian-dir <dir>]",
     "  agentdeck tasks rebuild-notes [--task <id|code|card>] [--project-root <dir>] [--obsidian-dir <dir>]",
+    "  agentdeck tasks reindex [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     "  agentdeck audit-untracked [--project-root <dir>] [--workspace <dir>] [--obsidian-dir <dir>] [--json] [--warn-only]",
     "  agentdeck agents [--agent <name>] [--project-root <dir>] [--state-dir <dir>] [--json]",
     "  agentdeck audit-privacy [--root <dir>] [--scope auto|git|release] [--config <file>] [--state-dir <dir>] [--json]",
     "  agentdeck rollback <ref> [--round <N>] [--dry-run | --apply] [--prune-new] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     "  agentdeck telemetry [--backfill] [--days 30] [--project <name>] [--agent <name>] [--min-samples <n>] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
-    "  agentdeck workbench refresh [--sync-graph] [--force-graph] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
+    "  agentdeck workbench refresh [--hub-project <name> ...] [--sync-graph] [--force-graph] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     "  agentdeck project init <name> [--code <code>] [--workspace <dir>] [--alias <alias> ...] [--goal <text>] [--notes <text>] [--lang <en|zh>] [--routing-file <file>] [--sync-graph] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
+    "  agentdeck project sub-hub [--ref <card>|--title <title>] [--project <name>] [--parent <card>] [--status active|archived] [--goal <text>] [--notes <text>] [--code <code>] [--workspace <dir>] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>]",
     "  agentdeck graph sync [--force] [--project-root <dir>] [--obsidian-dir <dir>] [--state-dir <dir>] [--json]",
     '  agentdeck later ["prompt"] (--in 2h | --at 16:30 | --when-reset) [--background] [--session <id>]',
     "  agentdeck later list | cancel <id>",
+    "  agentdeck doctor",
     "  agentdeck uninstall [--global]",
     "  agentdeck --version",
     "",
     "Commands:",
-    "  init       Set up this project (or split central Hub + target workspace) for detected agent CLIs.",
+    "  init       Initialize local files. --client selects one CLI. --global also grants shared permissions.",
     "             Also connects Codex and Antigravity in your global agent settings;",
-    "             --no-global leaves those alone and prints the steps instead.",
+    "             --no-global configures detected project integrations without global changes.",
     "  mcp        Start the Deck Core MCP server on stdio (agent CLIs launch this).",
     `  remote-mcp Start the stateless read-only Streamable HTTP MCP server (default ${DEFAULT_REMOTE_HOST}:${DEFAULT_REMOTE_PORT}).`,
     `  dashboard  Serve the live office dashboard on this computer (default port ${DEFAULT_DASHBOARD_PORT}).`,
@@ -86,6 +98,13 @@ function usage(): string {
     "  uninstall  Remove Deck Core from this project. --global also removes the Codex and",
     "             Antigravity settings that all your projects share.",
   ].join("\n");
+}
+
+function consumeBooleanFlag(args: string[], flag: string): boolean {
+  const index = args.indexOf(flag);
+  if (index < 0) return false;
+  args.splice(index, 1);
+  return true;
 }
 
 function consumeFlag(args: string[], flag: string): string | undefined {
@@ -314,8 +333,8 @@ async function run(): Promise<void> {
         throw new Error("remote-oauth add-client requires --client-id <id> and --agent-id <agentId>.");
       }
       const scopes = scopesRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) as RemoteMcpMode[];
-      if (scopes.length === 0 || scopes.some((s) => s !== "readonly" && s !== "review" && s !== "orchestrate")) {
-        throw new Error(`Invalid scopes "${scopesRaw}". Expected comma-separated readonly,review,orchestrate.`);
+      if (scopes.length === 0 || scopes.some((s) => s !== "readonly" && s !== "review" && s !== "brain" && s !== "orchestrate")) {
+        throw new Error(`Invalid scopes "${scopesRaw}". Expected comma-separated readonly,review,brain,orchestrate.`);
       }
 
       const clientSecret = clientSecretFlag?.trim() || `sh_cs_${randomBytes(24).toString("base64url")}`;
@@ -444,13 +463,67 @@ async function run(): Promise<void> {
       : undefined;
     const overrideAllowance = allowanceOverrideReason !== undefined ? true : undefined;
     const callerAgent = process.env.AGENTDECK_AGENT || "cli";
-    if (action === "rebuild-notes") {
+    if (action === "audit" && !rest.length) {
+      console.log(JSON.stringify(runtimeIssues(projectRoot)));
+    } else if (action === "rebuild-notes") {
       const written = rebuildObsidianTaskNotes(projectRoot, { taskId: consumeFlag(rest, "--task") });
       console.log(written.length > 0 ? written.join("\n") : "No Obsidian mirror notes written (set --obsidian-dir or AGENTDECK_OBSIDIAN_DIR).");
+    } else if (action === "reindex") {
+      const asJson = consumeBooleanFlag(rest, "--json");
+      if (rest.length > 0) throw new Error(`Unknown tasks reindex argument: ${rest[0]}`);
+      const summary = rebuildTaskIndexFromCards(projectRoot, vault, stateDirFlag ? resolve(stateDirFlag) : undefined);
+      if (asJson) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log(`Tasks reindex: scanned=${summary.scanned} inserted=${summary.inserted} updated=${summary.updated} skipped=${summary.skipped}`);
+      }
+    } else if (action === "history") {
+      const query = consumeFlag(rest, "--search");
+      const artifacts = consumeBooleanFlag(rest,"--artifacts");
+      if (rest.length !== 1) throw new Error("Expected a task reference");
+      console.log(taskHistory(rest[0]!,projectRoot,query,artifacts));
+    } else if (action === "resume") {
+      const start = consumeBooleanFlag(rest, "--start");
+      const flags: string[] = [];
+      if (start) {
+        if (stateDirFlag || obsidianFlag) throw new Error("Start requires the local hub state and vault");
+        for (const flag of ["--agent", "--session-id", "--model", "--effort"]) {
+          const value = consumeFlag(rest, flag);
+          if (value) flags.push(flag, value);
+        }
+        if (consumeBooleanFlag(rest, "--takeover")) flags.push("--takeover");
+        if (consumeBooleanFlag(rest, "--review")) flags.push("--kind", "review");
+      }
+      if (rest.length !== 1) throw new Error("Expected one task reference. Execution flags require --start.");
+      const view = resumeTask(rest[0]!, projectRoot);
+      if (!start) {
+        console.log(JSON.stringify(view));
+      } else {
+        // Delegate to the same locked writer as handoff, including identity and alias resolution.
+        const script = fileURLToPath(new URL("../../agent_dispatch.py", import.meta.url));
+        const result = spawnSync(process.env.AGENTDECK_PYTHON || (process.platform === "win32" ? "python" : "python3"),
+          ["-B", "-X", "utf8", script, "execution", "--event", "start", "--resume-start",
+           "--task-dir", view.card, ...flags], {
+            cwd: projectRoot, windowsHide: true, shell: false, encoding: "utf8",
+            env: { ...process.env, AGENTDECK_HUB_ROOT: projectRoot },
+          });
+        if (result.error) throw result.error;
+        if (result.status !== 0) throw new Error(result.stderr.trim() || "Execution start failed");
+        const execution = JSON.parse(result.stdout.trim());
+        console.log(JSON.stringify({ ...resumeTask(view.card, projectRoot), execution }));
+      }
     } else if (action === "status" && rest.length === 1) {
       console.log(JSON.stringify(getTask(rest[0]!, projectRoot), null, 2));
     } else if (action === "delegate") {
       const parent = consumeFlag(rest, "--parent");
+      const requestId = consumeFlag(rest, "--request-id");
+      const tier = consumeFlag(rest, "--tier");
+      if (tier !== undefined && tier !== "fast" && tier !== "balanced" && tier !== "strong" &&
+          tier !== "default" && tier !== "auto") throw new Error("Invalid tier");
+      if (rest.includes("--service-tier") || rest.includes("--reasoning-effort"))
+        throw new Error("Use a configured worker tier. Direct Codex flags require Python run.");
+      const noCard = consumeBooleanFlag(rest, "--no-card") || undefined;
+      const standaloneCard = consumeBooleanFlag(rest, "--standalone-card") || undefined;
       const code = consumeFlag(rest, "--code");
       const title = consumeFlag(rest, "--title");
       const projectName = consumeFlag(rest, "--project");
@@ -472,7 +545,7 @@ async function run(): Promise<void> {
       const sourceRoot = workspace ? resolve(workspace) : fallbackWorkspace;
       if (!existsSync(sourceRoot)) throw new Error(`Target workspace does not exist: "${sourceRoot}".`);
       console.log(JSON.stringify(delegateTask({
-        agent, prompt, projectRoot, sourceRoot, parent, code, title, permission, scope, projectName,
+        agent, prompt, projectRoot, sourceRoot, parent, requestId, tier, code, title, permission, scope, projectName, noCard, standaloneCard,
         model, overrideAllowance, allowanceOverrideReason, callerAgent,
       }), null, 2));
     } else if (action === "reassign" && rest.length >= 1 && rest.length <= 2) {
@@ -497,7 +570,9 @@ async function run(): Promise<void> {
     const agents = names.map(name => {
       const adapter = getAgentAdapter(name, registry);
       return { name, command: adapter.command, output: adapter.output, modelDefaults: adapter.modelDefaults,
-        tiers: adapter.tiers, modelAliases: adapter.modelAliases };
+        tiers: adapter.tiers, modelAliases: adapter.modelAliases,
+        capabilities: { scopeArgs: !!adapter.scope, permissionEnv: !!adapter.permissionEnv,
+          modelEnv: !!adapter.modelEnv, modelFlags: !!adapter.modelFlags, sessionWorkspace: !!adapter.sessionWorkspace } };
     });
     if (asJson) console.log(JSON.stringify(agents, null, 2));
     else for (const { name, command, modelDefaults, tiers } of agents) {
@@ -630,6 +705,12 @@ async function run(): Promise<void> {
     const projectRootFlag = consumeFlag(extra, "--project-root");
     const obsidianFlag = consumeFlag(extra, "--obsidian-dir");
     const stateDirFlag = consumeFlag(extra, "--state-dir");
+    const onlyHubProjects = new Set<string>();
+    while (extra.includes("--hub-project")) {
+      const name = consumeFlag(extra, "--hub-project");
+      if (!name?.trim()) throw new Error("--hub-project requires a project name.");
+      onlyHubProjects.add(name.trim());
+    }
     const asJson = extra.includes("--json");
     const syncGraph = extra.includes("--sync-graph") || extra.includes("--force-graph");
     const forceGraph = extra.includes("--force-graph");
@@ -642,7 +723,8 @@ async function run(): Promise<void> {
     const resolvedProjectRoot = projectRootFlag ? resolve(projectRootFlag) : process.cwd();
     const resolvedObsidian = obsidianFlag ? resolve(obsidianFlag) : (taskVault(resolvedProjectRoot) ?? resolvedProjectRoot);
     const resolvedStateDir = stateDirFlag ? resolve(stateDirFlag) : undefined;
-    const result = refreshWorkbench(resolvedProjectRoot, resolvedObsidian, resolvedStateDir);
+    const result = refreshWorkbench(resolvedProjectRoot, resolvedObsidian, resolvedStateDir,
+      undefined, onlyHubProjects.size ? onlyHubProjects : undefined, true);
     const graphResult = syncGraph ? ensureGraphConfig(resolvedObsidian, { force: forceGraph, stateDir: resolvedStateDir }) : undefined;
     if (asJson) {
       console.log(JSON.stringify(graphResult ? { ...result, graph: graphResult } : result, null, 2));
@@ -655,6 +737,26 @@ async function run(): Promise<void> {
 
   if (command === "project") {
     const sub = extra.shift();
+    if (sub === "sub-hub") {
+      const projectRoot = resolve(consumeFlag(extra, "--project-root") ?? process.env.AGENTDECK_HUB_ROOT ?? process.cwd());
+      const obsidianDir = resolve(consumeFlag(extra, "--obsidian-dir") ?? taskVault(projectRoot) ?? projectRoot);
+      const stateDir = consumeFlag(extra, "--state-dir");
+      const ref = consumeFlag(extra, "--ref");
+      const project = consumeFlag(extra, "--project");
+      const parent = consumeFlag(extra, "--parent");
+      const workspace = consumeFlag(extra, "--workspace");
+      const code = consumeFlag(extra, "--code");
+      const title = consumeFlag(extra, "--title");
+      const status = consumeFlag(extra, "--status") as SubHubStatus | undefined;
+      const goal = consumeFlag(extra, "--goal");
+      const notes = consumeFlag(extra, "--notes");
+      if (extra.length) throw new Error("Unknown project sub-hub arguments: " + extra.join(" "));
+      if (status && !SUB_HUB_STATUSES.has(status)) throw new Error("sub_hub status must be active or archived.");
+      console.log(JSON.stringify(upsertSubHub({
+        projectRoot, obsidianDir, stateDir, ref, project, workspace, parent, code, title, status, goal, notes,
+      }), null, 2));
+      return;
+    }
     if (sub !== "init") {
       console.log(usage());
       process.exitCode = 1;
@@ -789,6 +891,15 @@ async function run(): Promise<void> {
     return;
   }
 
+  if (command === "doctor") {
+    if (extra.length) throw Error("Run doctor from the vault root without arguments.");
+    const root = resolve(process.env.AGENTDECK_HUB_ROOT ?? process.cwd());
+    const report = diagnostics(root, process.env.AGENTDECK_STATE_DIR ?? join(root, ".agentdeck/state"),
+      process.env.AGENTDECK_OBSIDIAN_DIR ?? root, join(packageRoot, "bin/agentdeck.mjs"));
+    console.log(report.lines.join("\n"));
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
   if (command === "uninstall") {
     if (extra.some((flag) => flag !== "--global")) {
       console.log(usage());
@@ -799,14 +910,20 @@ async function run(): Promise<void> {
     return;
   }
 
-  // --yes was required before global setup became the default; still accepted.
+  // Keep the explicit legacy opt-in flags. Bare init never changes client permissions.
   const projectRootFlag = consumeFlag(extra, "--project-root");
   const workspaceFlag = consumeFlag(extra, "--workspace");
   const stateDirFlag = consumeFlag(extra, "--state-dir");
   if (stateDirFlag) process.env.AGENTDECK_STATE_DIR = resolve(stateDirFlag);
   const langFlag = command === "init" ? consumeFlag(extra, "--lang") : undefined;
   if (langFlag !== undefined && !isDeckLang(langFlag)) throw new Error("--lang must be en or zh.");
-  const initFlags = ["--no-global", "--yes", "-y"];
+  const selected = consumeFlag(extra, "--client");
+  if (selected !== undefined && selected !== "codex" && selected !== "claude" && selected !== "antigravity")
+    throw Error("Choose --client codex, claude or antigravity.");
+  const global = extra.some(flag => ["--global", "--yes", "-y"].includes(flag));
+  const localOnly = extra.includes("--no-global");
+  if (localOnly && (global || selected === "codex")) throw Error("Conflicting global settings.");
+  const initFlags = ["--global", "--no-global", "--yes", "-y"];
   if (command !== "init" || extra.some((flag) => !initFlags.includes(flag))) {
     console.log(usage());
     process.exitCode = command && command !== "help" && command !== "--help" ? 1 : 0;
@@ -820,9 +937,19 @@ async function run(): Promise<void> {
     projectRoot,
     targetWorkspace: workspaceFlag ? resolve(workspaceFlag) : undefined,
     stateDir: stateDirFlag ? resolve(stateDirFlag) : undefined,
-    global: !extra.includes("--no-global"),
+    global,
+    client: selected ?? (global || localOnly ? undefined : "local"),
   });
   console.log(report.lines.join("\n"));
+  if (global || localOnly || selected) return;
+  if (!existsSync(join(projectRoot, ".agentdeck/agent_dispatch.py")) && !existsSync(join(projectRoot, ".agentdeck/core"))) return;
+  const result = diagnostics(projectRoot, stateDirFlag ?? process.env.AGENTDECK_STATE_DIR ?? join(projectRoot, ".agentdeck/state"),
+    process.env.AGENTDECK_OBSIDIAN_DIR ?? projectRoot, join(packageRoot, "bin/agentdeck.mjs"), false);
+  console.log(result.lines.join("\n"));
+  if (!result.ok) process.exitCode = 1;
+  else console.log((lang === "zh" ? "试建一张卡 " : "Try your first card ") +
+    result.python + ' -B -X utf8 .agentdeck/agent_dispatch.py init --workspace . --title "' +
+    (lang === "zh" ? "检查帮助页" : "Check help page") + '" --agent codex --status in_progress');
 }
 
 try {

@@ -75,7 +75,7 @@ test("refreshWorkbench renders stats and projects", () => {
     assert.equal(res1.updated, true);
     assert.equal("focusSyncStatus" in res1, false);
     const md1 = readFileSync(join(root, "工作台.md"), "utf8");
-    assert.ok(md1.includes("<b>推进中</b> 1"));
+    assert.ok(md1.includes("<b>推进中</b> 0"), "pending handoff is counted only under needs human");
     assert.ok(md1.includes("<b>待我处理</b> 1"));
     assert.ok(md1.includes("DemoProj"));
     assert.ok(md1.includes("ad-demo.1"));
@@ -98,6 +98,11 @@ test("startWorkbenchWatcher suppresses self-writes and debounces card changes", 
     refreshWorkbench(root, root);
     const workbenchPath = join(root, "工作台.md");
     const currentMd = readFileSync(workbenchPath, "utf8");
+    const untouchedFolder = join(root, "项目", "Other");
+    mkdirSync(untouchedFolder, { recursive: true });
+    const untouchedRoot = join(untouchedFolder, "Other.md");
+    const legacyHub = "---\nad_type: project_hub\nproject: Other\n---\n\n# Other\n";
+    writeFileSync(untouchedRoot, legacyHub, "utf8");
     assert.equal(isSelfWrittenWorkbenchContent(workbenchPath, currentMd), true);
     assert.equal(isSelfWrittenWorkbenchContent(workbenchPath, currentMd + "\n<!-- manual edit -->"), false);
 
@@ -120,6 +125,13 @@ test("startWorkbenchWatcher suppresses self-writes and debounces card changes", 
       assert.ok(refreshCount >= 1, "watcher should debounce and trigger refresh on card edit");
       const updatedMd = readFileSync(workbenchPath, "utf8");
       assert.ok(updatedMd.includes("<b>推进中</b> 0"), "stats should reflect closed card");
+      assert.equal(readFileSync(untouchedRoot, "utf8"), legacyHub,
+        "a card edit must leave unrelated legacy project hubs intact");
+      writeFileSync(join(untouchedFolder, "ad-other.1_Task.md"),
+        "---\ntask_id: other-task\ncode: ad-other.1\nstatus: open\n---\n", "utf8");
+      await new Promise((r) => setTimeout(r, 600));
+      assert.equal(readFileSync(untouchedRoot, "utf8"), legacyHub,
+        "a background edit in a legacy project must leave migration to an explicit refresh");
     } finally {
       watcher.close();
     }

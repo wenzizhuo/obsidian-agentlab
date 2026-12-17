@@ -518,8 +518,8 @@ export function initializeContext(
   };
 }
 
-export function readChunk(id: string, projectRoot = process.cwd(), sourceRoot = projectRoot): string {
-  const filePath = chunkPath(id, projectRoot, sourceRoot);
+export function readChunk(id: string, projectRoot = process.cwd(), sourceRoot = projectRoot, stateDir?: string): string {
+  const filePath = chunkPath(id, projectRoot, sourceRoot, stateDir);
   if (!existsSync(filePath)) {
     throw new Error(`Unknown context chunk: ${id}`);
   }
@@ -530,18 +530,19 @@ export function updateChunk(
   input: UpdateChunkInput,
   projectRoot = process.cwd(),
   sourceRoot = projectRoot,
+  stateDir?: string,
 ): Chunk {
   if (input.content.length > MAX_CHUNK_CHARACTERS) {
     throw new ChunkTooLargeError(input.content.length);
   }
 
   const id = validateChunkId(input.id);
-  const location = contextLocation(projectRoot, sourceRoot);
+  const location = contextLocation(projectRoot, sourceRoot, stateDir);
   const { root, prefix, paths } = location;
   if (prefix) mkdirSync(paths.contextDir, { recursive: true });
-  else initializeContext(projectRoot);
+  else initializeContext(projectRoot, stateDir);
   return withContextWrite(projectRoot, db => {
-    const filePath = chunkPath(id, projectRoot, root);
+    const filePath = chunkPath(id, projectRoot, root, stateDir);
     const existing = existsSync(filePath) ? readWorkspaceChunk(filePath, id, Boolean(prefix)) : undefined;
     const coversFiles = input.coversFiles ?? existing?.coversFiles ?? [];
     const chunk: Chunk = {
@@ -553,7 +554,7 @@ export function updateChunk(
     writeAtomic(filePath, formatChunk(chunk));
     renderContextMap(location, indexChunks(db, location), true);
     return chunk;
-  });
+  }, stateDir);
 }
 
 export function relativeContextPath(path: string, projectRoot: string): string {

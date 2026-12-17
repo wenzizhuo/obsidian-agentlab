@@ -1,3 +1,5 @@
+> Historical design notes. Use the root README and current guides for setup and support.
+
 # Deck Core — Decisions
 
 Every decision made so far, and why. Add new ones at the bottom of the right table; never delete old ones. If a decision changes, mark the old one **Replaced by #N**.

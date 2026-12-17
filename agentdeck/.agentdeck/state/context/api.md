@@ -1,9 +1,9 @@
 ---
 title: CLI & MCP Entry Points
 read-when: Looking up local or Remote MCP tools, CLI entry points, command staging, or approved workspace checks.
-covers-files: [".agentdeck/SKILL.md",".agentdeck/AGENTDECK-WORKFLOW.md",".agentdeck/core/src/cli.ts",".agentdeck/core/src/mcp/server.ts",".agentdeck/core/src/mcp/command-tools.ts",".agentdeck/core/src/mcp/remote-config.ts",".agentdeck/core/src/mcp/remote-security.ts",".agentdeck/core/src/mcp/remote-tools.ts",".agentdeck/core/src/mcp/remote-write-tools.ts",".agentdeck/core/src/core/checks.ts",".agentdeck/core/test/mcp/docs-schema-sync.test.ts",".agentdeck/core/src/core/project-init.ts",".agentdeck/core/src/core/graph.ts"]
-updated-at: 2026-12-11T06:04:08.127Z
-source-hash: 5db5ec3c86c192feb789367535690225764a2fba399534ad7c58acbf30d079d6
+covers-files: [".agentdeck/SKILL.md",".agentdeck/AGENTDECK-WORKFLOW.md",".agentdeck/core/src/cli.ts",".agentdeck/core/src/mcp/server.ts",".agentdeck/core/src/mcp/command-tools.ts",".agentdeck/core/src/mcp/remote-config.ts",".agentdeck/core/src/mcp/remote-security.ts",".agentdeck/core/src/mcp/remote-tools.ts",".agentdeck/core/src/mcp/remote-write-tools.ts",".agentdeck/core/src/core/checks.ts",".agentdeck/core/test/mcp/docs-schema-sync.test.ts",".agentdeck/core/src/core/project-init.ts",".agentdeck/core/src/core/preflight.ts"]
+updated-at: 2026-12-16T10:59:12.485Z
+source-hash: f9561f83380fdc971bc20470279b58a6f0dc687c28b1fa68fae7debdd1e04aba
 ---
 
 # CLI & MCP Entry Points
@@ -26,7 +26,7 @@ Use the [daily playbook](../../SKILL.md) for the Node and Python CLI split, the 
 | `heartbeat` | Renew active leases. |
 | `release` | Release leases. |
 | `delegate` | Launch a fresh scoped task, optionally attached to a master card. |
-| `status` | Read task state, scope, and results. |
+| `status` | Use view=resume for compact takeover or history/artifacts with search and offset. Omit for delegated state and results. |
 | `wait` | Wait briefly for a task or retrieve its state. |
 | `reply` | Resume the session for a narrow follow-up. |
 | `cancel` | Cancel queued or active work. |
@@ -47,23 +47,27 @@ The hub fallback is `.agentdeck/state/checks.json`. Workspace-specific checks li
 |---|---|---|
 | `read_context_map` | readonly | Read a project's context index. |
 | `read_context_chunk` | readonly | Read one context chunk. |
-| `list_tasks` | readonly | Find cards and their current state. |
-| `read_workstate_snapshot` | readonly | Resume from alerts, active cards, pending handoffs and staged commands, leases, and SQLite state. |
+| `read_workstate_snapshot` | readonly | Aggregate alerts, active cards, filtered task ledger, pending handoffs/commands, and leases (Markdown status wins). |
+| `read_hub_overview` | readonly | Read a coordinator hub together with its direct children and aggregated status summary. |
+| `read_workspace_routing_policy` | readonly | Read effective Remote MCP mode, project routing, registered workspaces, and card policy. |
 | `routing_telemetry` | readonly | Read per-agent/model/effort evidence, with `low_confidence` below `min_samples`. |
-| `read_task_card` | readonly | Read a summary or paginated lines and optional details. |
+| `read_task_card` | readonly | Read view=resume, a summary or paginated lines and optional details. |
 | `read_evidence` | readonly | Read task provenance, changed files, and bounded run/log evidence. |
 | `list_workspace_files` | readonly | List files within an allowed workspace or the virtual docs workspace. |
 | `read_workspace_file` | readonly | Read bounded lines from an allowed file. |
-| `remote_host_telemetry` | readonly | Read configured SSH host telemetry. |
-| `remote_queue_status` | readonly | Read configured SSH queue status. |
-| `remote_list_files` | readonly | List files within an allowed SSH target root. |
-| `remote_read_or_search` | readonly | Read or search bounded output on an allowed SSH target. |
-| `upsert_plan_card` | review | Create or update a planning card, including lineage and optional attachment. |
+| `remote_host_telemetry` | readonly | Read configured SSH host telemetry (registered on demand when `remote-targets.local.json` defines targets). |
+| `remote_queue_status` | readonly | Read configured SSH queue status (registered on demand when `remote-targets.local.json` defines targets). |
+| `remote_list_files` | readonly | List files within an allowed SSH target root (registered on demand). |
+| `remote_read_or_search` | readonly | Read or search bounded output on an allowed SSH target (registered on demand). |
+| `upsert_plan_card` | review | Create or update a planning card (plus re-parenting and `task`→`sub_hub` upgrade in `brain` mode). |
 | `append_review_note` | review | Record review and optional attachment. A passing review can request a status transition to `completed` or `closed`. |
-| `handoff_to_local` | review | Notify a local session. Accepts optional `target_agent` and `suggested_scope`. |
+| `handoff_to_local` | review | Notify a local session (`create`), or `overwrite`/`withdraw` unconsumed handoffs in `brain` mode. |
+| `transition_card_status` | brain | Transition execution cards across the 6 primary states (plus `blocked`/`async`/`needs_decision` flags) or update `sub_hub` `active`/`archived`. |
+| `update_context_chunk` | brain | Write a shared context chunk under `.agentdeck/state/context/` and refresh `MAP.md`. |
+| `manage_shared_notes` | brain | Read or append persistent shared architectural/project notes (`notes.txt`). |
 | `delegate_task` | orchestrate | Start a headless local worker in an allowed workspace. |
 | `stage_command` | orchestrate | Stage a command for a card within the allowed workspace. |
 
 The read-only `AgentDeck-Docs` virtual workspace exposes `AGENTS.md`, `CLAUDE.md`, `.agentdeck/AGENTDECK-WORKFLOW.md`, `.agentdeck/SUBAGENT-DISPATCH.md`, and `SKILL.md`. The tracked skill at `.agentdeck/SKILL.md` is the fallback for the virtual skill.
 
-**Project and graph CLI.** Use `deck project init` to register a workspace, create its project hub and reserve project numbering. `deck graph sync` refreshes the native graph preset. `deck workbench refresh` updates project hubs and the workbench fallback while the interactive Workbench reads the local card set.
+Coordinator creation and updates use `deck project sub-hub`, Python `init --ad-type sub_hub` / `handoff --status active|archived`, or Remote MCP `upsert_plan_card` with `ad_type: sub_hub`. Dispatch preflight refuses direct coordinator use. A standalone child uses `--parent <hub> --standalone-card`. `workbench refresh --hub-project <name>` limits directory writes to the indicated projects, and `agentdeck tasks reindex` rebuilds the SQLite `tasks` query index from Markdown cards.

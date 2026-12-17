@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
@@ -69,7 +69,7 @@ test("api.md lists every local MCP tool and no phantom tools", async () => {
 test("api.md lists every Remote MCP tool at its registered scope and no phantom tools", async () => {
   const docs = toolRows("Remote MCP tools");
   const fixtureHash = hashSecretScrypt("docs-sync fixture");
-  for (const mode of ["readonly", "review", "orchestrate"] as const) {
+  for (const mode of ["readonly", "review", "brain", "orchestrate"] as const) {
     const client = new Client({ name: "docs-sync", version: "1" });
     const server = new McpServer({ name: "agentdeck", version: "1" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -78,6 +78,7 @@ test("api.md lists every Remote MCP tool at its registered scope and no phantom 
       configPath: join(coreRoot, "package.json"),
       mode,
       projectRoot: repoRoot,
+      remoteTargetsPath: join(coreRoot, "../state/remote-targets.example.json"),
       adminPasswordHash: fixtureHash,
       oauthClients: [{
         clientId: "docs-sync",
@@ -92,11 +93,17 @@ test("api.md lists every Remote MCP tool at its registered scope and no phantom 
       await server.connect(serverTransport);
       await client.connect(clientTransport);
       const tools = await listTools(client);
-      const scopes = mode === "readonly" ? ["readonly"] : mode === "review" ? ["readonly", "review"] : ["readonly", "review", "orchestrate"];
+      const scopes = mode === "readonly"
+        ? ["readonly"]
+        : mode === "review"
+          ? ["readonly", "review"]
+          : mode === "brain"
+            ? ["readonly", "review", "brain"]
+            : ["readonly", "review", "brain", "orchestrate"];
       const expected = [...docs].filter(([, scope]) => scopes.includes(scope)).map(([name]) => name);
       assert.deepEqual([...tools.keys()].sort(), expected.sort(), mode);
       assert.deepEqual(tools.get("read_task_card"), ["include_details", "max_lines", "recent_rounds", "ref", "start_line", "view"]);
-      assert.deepEqual(tools.get("read_workstate_snapshot"), ["include_recent_closed", "max_items", "recent_hours"]);
+      assert.deepEqual(tools.get("read_workstate_snapshot"), ["agent", "include_python_cards", "include_recent_closed", "max_items", "project", "recent_hours", "status"]);
       if (mode !== "readonly") {
         assert.ok(tools.get("handoff_to_local")?.includes("suggested_scope"));
         assert.ok(tools.get("handoff_to_local")?.includes("target_agent"));
@@ -114,7 +121,7 @@ test("api.md lists every Remote MCP tool at its registered scope and no phantom 
     }
   }
   for (const [name, scope] of docs) {
-    assert.ok(["readonly", "review", "orchestrate"].includes(scope), `${name}: invalid scope ${scope}`);
+    assert.ok(["readonly", "review", "brain", "orchestrate"].includes(scope), `${name}: invalid scope ${scope}`);
   }
 });
 
@@ -140,6 +147,7 @@ test("AgentDeck-Docs exposes all five tracked documents on a fresh clone", () =>
 test("tracked instructions match the installed block and respect byte budgets", () => {
   const root = mkdtempSync(join(tmpdir(), "agentdeck-docs-"));
   try {
+    if (existsSync(join(repoRoot, "Other Tasks"))) mkdirSync(join(root, "Other Tasks"));
     installAgentInstructions(root);
     for (const name of ["AGENTS.md", "CLAUDE.md"]) {
       const tracked = read(name);
@@ -245,14 +253,14 @@ test("the workflow documents exactly the preflight error and warning codes", () 
   const recorded = new Set(workflow.match(code));
   const implementation = new Set(read(".agentdeck/core/src/core/preflight.ts").match(code));
   assert.deepEqual(recorded, implementation);
-  assert.equal([...recorded].filter(name => name.startsWith("ERR_")).length, 9);
+  assert.equal([...recorded].filter(name => name.startsWith("ERR_")).length, 10);
   assert.equal([...recorded].filter(name => name.startsWith("WARN_")).length, 4);
 });
 
 test("tracked agent instructions and public docs stay model-neutral and free of private identifiers", () => {
-  const forbidden = /\b(?:gpt-\d[\w.-]*|gemini[- .]+\d[\w.-]*|gemini\s+(?:flash|pro)|deepseek(?:-[\w.]+)?|kimi(?:-[\w.]+)?|claude-(?:sonnet|opus|haiku)[\w.-]*|haiku|sonnet|opus|luna|sol|astra|sharelane|agenthub|aaamydata|vdm quantization|ad-dq|ah-dk)\b/i;
+  const forbidden = /\b(?:gpt-\d[\w.-]*|gemini[- .]+\d[\w.-]*|gemini\s+(?:flash|pro)|deepseek(?:-[\w.]+)?|kimi(?:-[\w.]+)?|claude-(?:sonnet|opus|haiku)[\w.-]*|haiku|sonnet|opus|luna|sol|astra|sharelane|agenthub|[a]aamydata|[v]dm quantization|[a]d-dq|[a]h-dk)\b/i;
   const docs = [
-    "AGENTS.md", "CLAUDE.md", "README.md", skillPath, workflowPath, dispatchPath,
+    "AGENTS.md", "CLAUDE.md", skillPath, workflowPath, dispatchPath,
     ".agentdeck/core/AGENTS.md", ".agentdeck/core/CLAUDE.md", ".agentdeck/core/README.md",
     ".agentdeck/core/src/core/instructions.ts",
   ];
@@ -260,6 +268,12 @@ test("tracked agent instructions and public docs stay model-neutral and free of 
     docs.push(...readdirSync(join(repoRoot, dir), { recursive: true, withFileTypes: true })
       .filter(entry => entry.isFile() && /\.(?:md|txt)$/i.test(entry.name))
       .map(entry => relative(repoRoot, join(entry.parentPath, entry.name))));
+  }
+  // The authoring vault has no landing pages. Run the same strict gate against
+  // an explicitly supplied distribution, or against this checkout by default.
+  const distribution = process.env.DECK_PUBLIC_DOCS_ROOT || repoRoot;
+  for (const name of ["README.md", "README_zh.md", "CONTRIBUTING.md"]) {
+    assert.doesNotMatch(readFileSync(join(distribution, name), "utf8"), forbidden, name);
   }
   for (const path of docs) {
     assert.doesNotMatch(read(path), forbidden, path);

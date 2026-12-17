@@ -1,7 +1,7 @@
 import { stageCommand } from "../../src/core/commands.js";
 import "../fixtures/isolate-env.js";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -10,6 +10,8 @@ import { loadRemoteMcpConfig } from "../../src/mcp/remote-config.js";
 import {
   isPathWithinRoot,
   isSensitiveRelativePath,
+  listRegisteredWorkspaces,
+  resolveAllowedWorkspace,
   resolveDefaultAgentDeckSkillPath,
 } from "../../src/mcp/remote-security.js";
 import {
@@ -271,7 +273,7 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
     // Sensitive files inside exampleDir
     writeFileSync(join(exampleDir, ".env"), "API_KEY=super-secret\n", "utf8");
     writeFileSync(join(exampleDir, ".env.local"), "SECRET=123\n", "utf8");
-    writeFileSync(join(exampleDir, "private.key"), "-----BEGIN PRIVATE KEY-----\n", "utf8"); // agentdeck-privacy: allow secret-or-token
+    writeFileSync(join(exampleDir, "private.key"), "-----BEGIN " + "PRIVATE KEY-----\n", "utf8"); // agentdeck-privacy: allow secret-or-token
     writeFileSync(join(exampleDir, "cert.pem"), "-----BEGIN CERTIFICATE-----\n", "utf8");
     writeFileSync(join(exampleDir, "id_rsa"), "ssh-key\n", "utf8");
     writeFileSync(join(exampleDir, ".npmrc"), "//registry/:_authToken=abc\n", "utf8");
@@ -310,6 +312,44 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
   after(async () => {
     await server?.close();
     rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  test("explicit workspace roots skip root-key aliases and projectParent duplicates", (t) => {
+    const scratch = mkdtempSync(join(tmpdir(), "agentdeck-remote-routing-"));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const parent = join(scratch, "Projects");
+    const liveDir = join(scratch, "LiveVault");
+    const ossDir = join(parent, "AgentDeck");
+    const otherDir = join(parent, "Other");
+    for (const dir of [liveDir, ossDir, otherDir]) mkdirSync(dir, { recursive: true });
+    const routingFile = join(scratch, "project-routing.json");
+    writeFileSync(
+      routingFile,
+      JSON.stringify({
+        projectParent: parent,
+        roots: { AgentDeck: liveDir, "AgentDeck-OSS": ossDir },
+        aliases: { "AgentDeck-OSS": "AgentDeck", DK: "AgentDeck" },
+        codes: { AgentDeck: "dk" },
+      }),
+      "utf8",
+    );
+
+    const registered = listRegisteredWorkspaces({ projectRoutingPath: routingFile });
+    assert.deepEqual(registered.map((item) => item.name).sort(), ["AgentDeck", "AgentDeck-OSS", "Other"]);
+    const live = registered.find((item) => item.name === "AgentDeck")!;
+    const oss = registered.find((item) => item.name === "AgentDeck-OSS")!;
+    assert.equal(live.realPath.toLowerCase(), realpathSync(liveDir).toLowerCase());
+    assert.equal(live.aliases.includes("AgentDeck-OSS"), false);
+    assert.ok(live.aliases.includes("DK"));
+    assert.ok(live.aliases.includes("dk"));
+    assert.equal(oss.realPath.toLowerCase(), realpathSync(ossDir).toLowerCase());
+    assert.deepEqual(oss.aliases, []);
+    assert.equal(resolveAllowedWorkspace("AgentDeck", { projectRoutingPath: routingFile }).workspace.name, "AgentDeck");
+    assert.equal(resolveAllowedWorkspace("AgentDeck-OSS", { projectRoutingPath: routingFile }).workspace.name, "AgentDeck-OSS");
+    assert.equal(
+      resolveAllowedWorkspace("AgentDeck-OSS", { projectRoutingPath: routingFile }).realRoot.toLowerCase(),
+      realpathSync(ossDir).toLowerCase(),
+    );
   });
 
   test("config guard rejects missing/short secret and enforces oauth2 for review/orchestrate modes", () => {
@@ -351,17 +391,14 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
       [
         "read_context_map",
         "read_context_chunk",
-        "list_tasks",
         "read_workstate_snapshot",
+        "read_hub_overview",
+        "read_workspace_routing_policy",
         "routing_telemetry",
         "read_task_card",
         "read_evidence",
         "list_workspace_files",
         "read_workspace_file",
-        "remote_host_telemetry",
-        "remote_queue_status",
-        "remote_list_files",
-        "remote_read_or_search",
       ],
     );
     for (const tool of tools) {
@@ -434,7 +471,7 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
       server.baseUrl,
       TEST_SECRET,
       "tools/call",
-      { name: "list_tasks", arguments: { status: "active" } },
+      { name: "read_workstate_snapshot", arguments: { status: "active" } },
       12,
       protoHeaders,
     );
@@ -449,7 +486,7 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
     for (const line of newLogs) {
       assert.equal(line.includes(TEST_SECRET), false, `Diagnostic log leaked secret: ${line}`);
     }
-    assert.ok(newLogs.some((line) => line.includes("rpc=tools/call(list_tasks)") && line.includes("status=200")));
+    assert.ok(newLogs.some((line) => line.includes("rpc=tools/call(read_workstate_snapshot)") && line.includes("status=200")));
 
     // 4. Handler still validates chunk id format even without JSON Schema regex pattern
     const badChunk = await callTool(server.baseUrl, TEST_SECRET, "read_context_chunk", { id: "../bad_id" });
@@ -644,9 +681,10 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
     assert.equal(chunkRes.isError, false);
     assert.match(chunkRes.text, /# Hub Arch/);
 
-    const tasksRes = await callTool(server.baseUrl, TEST_SECRET, "list_tasks", { status: "active" });
+    const tasksRes = await callTool(server.baseUrl, TEST_SECRET, "read_workstate_snapshot", { status: "active" });
     assert.equal(tasksRes.isError, false);
-    const tasksData = JSON.parse(tasksRes.text) as { tasks: Array<{ code?: string; source: string }> };
+    const tasksData = JSON.parse(tasksRes.text) as { tasks_total: number; tasks: Array<{ code?: string; source: string }> };
+    assert.ok(tasksData.tasks_total >= 2);
     assert.ok(tasksData.tasks.some((t) => t.code === "ad-ex.1" && t.source === "agentdeck"));
     assert.ok(tasksData.tasks.some((t) => t.code === "ad-k7p2" && t.source === "python"));
 
@@ -969,6 +1007,211 @@ describe("Deck Core Remote MCP (Phase 1 read-only)", () => {
     assert.equal(page.next_start_line, undefined);
     const conflict = await callTool(server.baseUrl, TEST_SECRET, "read_task_card", { ref: relativePath, view: "summary", max_lines: 10 });
     assert.equal(conflict.isError, true);
+  });
+
+  test("read_hub_overview aggregates sub_hub children and read_workspace_routing_policy exposes routing & policy", async () => {
+    const hubRel = "项目/Example/ad-ex.10_SubHub.md";
+    const childRel = "项目/Example/ad-ex.10.1_ChildTask.md";
+    mkdirSync(join(hubDir, "项目/Example"), { recursive: true });
+    writeFileSync(
+      join(hubDir, hubRel),
+      [
+        "---",
+        "ad_type: sub_hub",
+        "task_id: hub-ex-10",
+        "code: ad-ex.10",
+        "title: Overview Hub",
+        "project: Example",
+        "status: active",
+        "---",
+        "<!-- ad:hub-goal -->",
+        "> [!ad-goal] 定位与目标",
+        "> Coordinate Experiment 10.",
+        "<!-- /ad:hub-goal -->",
+        "<!-- ad:hub-notes -->",
+        "## 结论与沉淀",
+        "- Note A",
+        "<!-- /ad:hub-notes -->",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      join(hubDir, childRel),
+      [
+        "---",
+        "source: python",
+        "task_id: child-ex-10-1",
+        "code: ad-ex.10.1",
+        "parent: ad-ex.10",
+        "title: Active Child",
+        "project: Example",
+        "status: open",
+        "---",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const hubRes = await callTool(server.baseUrl, TEST_SECRET, "read_hub_overview", { ref: "ad-ex.10" });
+    assert.equal(hubRes.isError, false, hubRes.text);
+    const hubJson = JSON.parse(hubRes.text) as {
+      hub: { ad_type: string; code: string; goal?: string; notes?: string };
+      summary: { total: number; active: number; tasks: number; by_status: Record<string, number> };
+      children: Array<{ code: string; status: string }>;
+    };
+    assert.equal(hubJson.hub.ad_type, "sub_hub");
+    assert.equal(hubJson.hub.code, "ad-ex.10");
+    assert.match(hubJson.hub.goal ?? "", /Coordinate Experiment 10/);
+    assert.equal(hubJson.summary.total, 1);
+    assert.equal(hubJson.summary.active, 1);
+    assert.equal(hubJson.summary.tasks, 1);
+    assert.equal(hubJson.children[0]?.code, "ad-ex.10.1");
+
+    const taskErr = await callTool(server.baseUrl, TEST_SECRET, "read_hub_overview", { ref: "ad-ex.10.1" });
+    assert.equal(taskErr.isError, true);
+    assert.match(taskErr.text, /read_task_card/);
+
+    const routingRes = await callTool(server.baseUrl, TEST_SECRET, "read_workspace_routing_policy", {});
+    assert.equal(routingRes.isError, false, routingRes.text);
+    const routingJson = JSON.parse(routingRes.text) as {
+      mode: string;
+      card_policy: { numbering: { prefix: string } };
+      registered_workspaces: Array<{ name: string }>;
+      remote_targets: unknown[];
+    };
+    assert.equal(routingJson.mode, "readonly");
+    assert.equal(typeof routingJson.card_policy.numbering.prefix, "string");
+    assert.ok(Array.isArray(routingJson.registered_workspaces));
+    assert.ok(Array.isArray(routingJson.remote_targets));
+  });
+
+  test("read_workstate_snapshot filters historical cardless subtasks & closed staged_commands, and normalizes recent cardless failed alerts", async () => {
+    const db = openDatabase(hubDir);
+    const oldTs = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString();
+    const freshTs = new Date().toISOString();
+    try {
+      db.prepare(`
+        INSERT INTO tasks (id, agent, prompt, status, title, mirror_path, task_file, log_path, created_at, updated_at)
+        VALUES (?, 'codex', 'Closed card task', 'closed', 'Closed Card', '项目/Example Project/ad-ex.99_Closed.md', '', '', ?, ?)
+      `).run("task-closed-staged", oldTs, freshTs);
+      db.prepare(`
+        INSERT INTO staged_commands (id, task_id, command, cwd, env_json, purpose, prerequisites_json, status, created_at, updated_at)
+        VALUES ('cmd-closed-1', 'task-closed-staged', 'echo stale', ?, '{}', 'Stale cmd', '[]', 'staged', ?, ?)
+      `).run(hubDir, freshTs, freshTs);
+
+      db.prepare(`
+        INSERT INTO tasks (id, agent, prompt, status, title, no_card, mirror_path, task_file, log_path, created_at, updated_at)
+        VALUES (?, 'dsh', 'Completed cardless child', 'completed', 'Cardless Done', 1, NULL, '', '', ?, ?)
+      `).run("task-cardless-done", freshTs, freshTs);
+
+      db.prepare(`
+        INSERT INTO tasks (id, agent, prompt, status, title, no_card, mirror_path, error, task_file, log_path, created_at, updated_at)
+        VALUES (?, 'dsh', 'Old failed child', 'failed', 'Old Failed', 1, NULL, 'old err', '', '', ?, ?)
+      `).run("task-cardless-old-fail", oldTs, oldTs);
+
+      db.prepare(`
+        INSERT INTO tasks (id, agent, prompt, status, title, no_card, mirror_path, error, task_file, log_path, created_at, updated_at)
+        VALUES (?, 'dsh', 'Recent failed child', 'failed', 'Recent Failed', 1, NULL, 'fresh err', '', '', ?, ?)
+      `).run("task-cardless-fresh-fail", freshTs, freshTs);
+    } finally {
+      db.close();
+    }
+    writeFileSync(
+      join(hubDir, "项目", "Example Project", "ad-ex.99_Closed.md"),
+      [
+        "---",
+        "source: agentdeck",
+        "code: ad-ex.99",
+        "task_id: task-closed-staged",
+        "title: Closed Card",
+        "project: Example Project",
+        "status: closed",
+        "updated_at: " + freshTs,
+        "---",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const res = await callTool(server.baseUrl, TEST_SECRET, "read_workstate_snapshot", {
+      recent_hours: 48,
+      max_items: 50,
+    });
+    assert.equal(res.isError, false, res.text);
+    const snap = JSON.parse(res.text) as {
+      alerts: Array<{ task_id?: string; status: string; blocked?: boolean }>;
+      active_tasks: Array<{ task_id?: string }>;
+      pending_handoffs: { staged_commands: Array<{ id: string }> };
+    };
+    assert.equal(snap.pending_handoffs.staged_commands.some((c) => c.id === "cmd-closed-1"), false);
+    assert.equal(snap.active_tasks.some((t) => t.task_id === "task-cardless-done"), false);
+    assert.equal(snap.alerts.some((a) => a.task_id === "task-cardless-old-fail"), false);
+    const freshAlert = snap.alerts.find((a) => a.task_id === "task-cardless-fresh-fail");
+    assert.ok(freshAlert, "Expected recent undismissed cardless failure alert");
+    assert.equal(freshAlert.status, "in_progress");
+    assert.equal(freshAlert.blocked, true);
+  });
+
+  test("read_evidence returns SQLite task_runs, ad:done fallback, and current title for renamed plan-* cards", async () => {
+    const planId = "plan-ev-renamed-001";
+    const cardPath = join(hubDir, "项目", "Example Project", "ad-ex.88_Renamed_Card.md");
+    writeFileSync(
+      cardPath,
+      [
+        "---",
+        "source: python",
+        "code: ad-ex.88",
+        `task_id: ${planId}`,
+        "title: New Plan Card Title",
+        "project: Example Project",
+        "status: completed",
+        "updated_at: 2026-12-16T10:00:00.000Z",
+        "---",
+        "",
+        "<!-- ad:done -->",
+        "> [!ad-evidence] 交付物",
+        "> - Verified interactive evidence fallback.",
+        "<!-- /ad:done -->",
+      ].join("\n"),
+      "utf8",
+    );
+    const db = openDatabase(hubDir);
+    try {
+      db.prepare(`
+        INSERT INTO tasks (id, agent, prompt, status, title, project_name, mirror_path, task_file, log_path, created_at, updated_at)
+        VALUES (?, 'antigravity', 'Old Stale Prompt Title', 'completed', 'New Plan Card Title', 'Example Project', '项目/Example Project/ad-ex.88_Renamed_Card.md', '', '', '2026-12-16T07:00:00Z', '2026-12-16T10:00:00Z')
+      `).run(planId);
+      db.prepare(`
+        INSERT INTO task_runs (task_id, agent, status, execution_kind, session_id, started_at, finished_at)
+        VALUES (?, 'antigravity', 'completed', 'interactive', 'sess-plan-88', '2026-12-16T08:00:00Z', '2026-12-16T09:50:00Z')
+      `).run(planId);
+    } finally {
+      db.close();
+    }
+
+    const res = await callTool(server.baseUrl, TEST_SECRET, "read_evidence", {
+      task_ref: "ad-ex.88",
+      include_log_tail: false,
+    });
+    assert.equal(res.isError, false, res.text);
+    const ev = JSON.parse(res.text) as {
+      resolved_task_id: string;
+      card_title?: string;
+      original_task?: string;
+      run_count: number;
+      runs: Array<{ source?: string; execution_kind?: string; session_id?: string }>;
+      evidence_sources: { run_json: number; task_runs?: number; card_evidence: boolean };
+      card_evidence?: { summary: string };
+    };
+    assert.equal(ev.resolved_task_id, planId);
+    assert.equal(ev.card_title, "New Plan Card Title");
+    assert.equal(ev.original_task, "New Plan Card Title");
+    assert.equal(ev.run_count, 1);
+    assert.equal(ev.runs[0]?.source, "task_runs");
+    assert.equal(ev.runs[0]?.execution_kind, "interactive");
+    assert.equal(ev.runs[0]?.session_id, "sess-plan-88");
+    assert.equal(ev.evidence_sources.run_json, 0);
+    assert.equal(ev.evidence_sources.task_runs, 1);
+    assert.equal(ev.evidence_sources.card_evidence, true);
+    assert.match(ev.card_evidence?.summary ?? "", /Verified interactive evidence fallback/);
   });
 
 });

@@ -1,3 +1,9 @@
+import { installClaimGuardScript } from "../../src/core/hooks.js";
+import { upsertSubHub } from "../../src/core/project-init.js";
+import { stageCommand } from "../../src/core/commands.js";
+import { claimPaths } from "../../src/core/claims.js";
+import { delegateTask } from "../../src/core/tasks.js";
+import { runSyncPreflightChecks } from "../../src/core/preflight.js";
 import "../fixtures/isolate-env.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -9,10 +15,19 @@ import { fileURLToPath } from "node:url";
 import { cardCodePattern, DEFAULT_CARD_POLICY } from "../../src/core/card-policy.js";
 import { openDatabase } from "../../src/core/database.js";
 import { initProject } from "../../src/core/project-init.js";
+import { reserveTaskCode, resolveTaskId, taskVault } from "../../src/core/task-codes.js";
 import { refreshWorkbench, scanWorkbenchCards } from "../../src/core/workbench.js";
 
 const coreRoot = fileURLToPath(new URL("../..", import.meta.url));
 const bin = join(coreRoot, "bin/agentdeck.mjs");
+
+function frontmatterField(cardPath: string, field: string): unknown {
+  const text = readFileSync(cardPath, "utf8");
+  const header = /^﻿?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
+  const line = header.split(/\r?\n/).find((entry) => entry.startsWith(field + ":"));
+  assert.ok(line, `missing frontmatter field ${field}`);
+  return JSON.parse(line.slice(field.length + 1).trim());
+}
 
 test("initProject registers routing, creates Project Hub as init card, and preserves user notes on refresh", (t) => {
   const root = mkdtempSync(join(tmpdir(), "agentdeck-project-init-zh-"));
@@ -57,8 +72,8 @@ test("initProject registers routing, creates Project Hub as init card, and prese
   assert.match(hubText, /initialized_at: "2026-12-04"/);
   assert.doesNotMatch(hubText, /^task_id:/m);
   assert.doesNotMatch(hubText, /^status:/m);
-  assert.match(hubText, /## 项目初始化与概况/);
-  assert.match(hubText, /`nv`（新任务从 `ad-nv\.1` 起）/);
+  assert.match(hubText, /> \[!ad-goal\] 定位与目标/);
+  assert.match(hubText, /class="ad-meta"><span><b>项目代号<\/b> nv<\/span>/);
   assert.match(hubText, /搭建 Nova 项目空间与首轮实验流水线。/);
   assert.match(hubText, /业务任务直接从 ad-nv\.1 起号。/);
 
@@ -90,7 +105,7 @@ test("initProject registers routing, creates Project Hub as init card, and prese
   assert.equal(refreshed.updated, true);
   const afterRefresh = readFileSync(res.hubPath, "utf8");
   assert.match(afterRefresh, /搭建 Nova 项目空间与首轮实验流水线。/);
-  assert.match(afterRefresh, /\[\[项目\/Nova\/ad-nv\.1_FirstTask\|ad-nv\.1 · First Real Task\]\]/);
+  assert.match(afterRefresh, /\[\[项目\/Nova\/ad-nv\.1_FirstTask\|First Real Task\]\]/);
 
   // Conflicting code or alias for a different project is rejected.
   assert.throws(
@@ -200,8 +215,8 @@ test("deck project init CLI supports English vaults and backfills existing legac
 
   const updated = readFileSync(hubPath, "utf8");
   assert.match(updated, /project_code: "hl"/);
-  assert.match(updated, /## Project Overview & Initialization/);
-  assert.match(updated, /`hl` \(tasks start at `ad-hl\.1`\)/);
+  assert.match(updated, /> \[!ad-goal\] Positioning & Goal/);
+  assert.match(updated, /class="ad-meta"><span><b>Project Code<\/b> hl<\/span>/);
   assert.match(updated, /Coordinate Helios runtime tasks\./);
   assert.match(updated, /Keep these handwritten notes\./);
 });
@@ -213,4 +228,176 @@ test("card numbering defaults disable top-level .0 while cardCodePattern accepts
   assert.equal(pattern.test("ad-ex.1.0"), true);
   assert.equal(pattern.test("ad-ex.1.4.01"), false);
   assert.equal(pattern.test("ad-ex.1.4.00"), false);
+});
+
+test("numbered hubs infer the nearest live coordinator and honor explicit parents", t => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-numbered-"));
+  t.after(() => rmSync(root, { recursive:true, force:true }));
+  const vault = { projectRoot: root, obsidianDir: root };
+  initProject({ ...vault, name:"Alpha", code:"al", lang:"en" });
+  const create = (code:string, parent?:string) => upsertSubHub({ ...vault, project:"Alpha", title:code, code, parent });
+  const main = create("8");
+  const nested = create("8.7");
+  const note = (ref: typeof main) => readFileSync(join(root,ref.card_path),"utf8");
+  assert.match(note(nested), /parent: "ad-al\.8"/);
+  assert.match(note(create("8.7.0.1")), /parent: "ad-al\.8\.7"/);
+  assert.match(note(create("8.7.2",main.code)), /parent: "ad-al\.8"/);
+});
+
+test("nested coordinator cards keep a direct directory and reject execution bindings", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-coordinators-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const vault = { projectRoot: root, obsidianDir: root };
+  const project = initProject({ ...vault, name: "Alpha", code: "al", lang: "en" });
+  const alpha = upsertSubHub({ ...vault, project: "Alpha", title: "Branch", code: "ad-al.1", notes: "  keep these notes" });
+  const nested = upsertSubHub({ ...vault, title: "Deep Branch", parent: alpha.code });
+  const nestedPath = join(root, nested.card_path);
+  const leafPath = join(root, "Projects", "Alpha", "ad-al.1.1.1_Leaf.md");
+  writeFileSync(leafPath, [
+    "---", "task_id: leaf-task", "code: ad-al.1.1.1", "status: in_progress",
+    "title: Leaf", "review_status: pending", "parent: " + nested.code, "---", "",
+  ].join("\n"));
+  refreshWorkbench(root, root, undefined, "en");
+  const directory = (path: string) => readFileSync(path, "utf8").split("<!-- ad:hub-children -->")[1]!.split("<!-- /ad:hub-children -->")[0]!;
+  assert.match(directory(project.hubPath), /Branch/);
+  assert.doesNotMatch(directory(project.hubPath), /Deep Branch|Leaf/);
+  assert.match(directory(join(root, alpha.card_path)), /Deep Branch/);
+  assert.doesNotMatch(directory(join(root, alpha.card_path)), /Leaf/);
+  assert.match(directory(nestedPath), /Leaf/);
+  assert.match(readFileSync(nestedPath, "utf8"), /Dashboard.*Alpha.*Branch/);
+  const notes = (path: string) => readFileSync(path, "utf8").split("<!-- ad:hub-notes -->")[1];
+  const before = notes(join(root, alpha.card_path));
+  upsertSubHub({ ...vault, ref: alpha.code, status: "archived" });
+  assert.match(readFileSync(join(root, alpha.card_path), "utf8"), /^status: "archived"/m);
+  assert.equal(notes(join(root, alpha.card_path)), before);
+  assert.equal(refreshWorkbench(root, root, undefined, "en").hubsUpdated, 0);
+  assert.deepEqual(scanWorkbenchCards(root).map(card => card.taskId), ["leaf-task"]);
+  assert.throws(() => upsertSubHub({ ...vault, ref: alpha.code, parent: nested.code }), /Cyclic/);
+
+  for (const ref of [alpha.code, alpha.task_id, project.relativeHubPath]) {
+    assert.ok(ref);
+    assert.throws(() => claimPaths({ ...vault, taskRef: ref, paths: ["src/x"], intent: "test", agent: "codex" }), /Coordinator card.*write lease/);
+    assert.throws(() => stageCommand({ taskId: ref, command: "echo test", purpose: "test" }, root), /Coordinator card.*stage a command/);
+    assert.throws(() => delegateTask({ ...vault, agent: "codex", prompt: "verify the task", parent: ref, noCard: true }), /Coordinator card.*execute a worker/);
+    assert.equal(runSyncPreflightChecks({
+      agent: "codex", sourceRoot: root, projectRoot: root, taskId: ref,
+    }).issues[0]?.code, "ERR_COORDINATOR_CARD");
+  }
+});
+
+test("new sub-hubs inherit missing workspace from parent or configured project route", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-subhub-workspace-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspaces", "Alpha");
+  const override = join(root, "workspaces", "Override");
+  const betaWorkspace = join(root, "workspaces", "Beta");
+  for (const dir of [workspace, override, betaWorkspace]) mkdirSync(dir, { recursive: true });
+  const vault = { projectRoot: root, obsidianDir: root, lang: "en" as const };
+
+  const alpha = initProject({ ...vault, name: "Alpha", code: "al", workspace });
+  const normalizedWorkspace = workspace.replaceAll("\\", "/");
+  const fromHub = upsertSubHub({ ...vault, project: "Alpha", title: "Hub child", parent: alpha.relativeHubPath });
+  assert.equal(frontmatterField(join(root, fromHub.card_path), "workspace"), normalizedWorkspace);
+  const fromParent = upsertSubHub({ ...vault, project: "Alpha", title: "Nested child", parent: fromHub.code });
+  assert.equal(frontmatterField(join(root, fromParent.card_path), "workspace"), normalizedWorkspace);
+  const explicit = upsertSubHub({ ...vault, project: "Alpha", title: "Explicit child", parent: fromHub.code, workspace: override });
+  assert.equal(frontmatterField(join(root, explicit.card_path), "workspace"), override);
+
+  initProject({ ...vault, name: "Beta", code: "be", workspace: betaWorkspace });
+  const routed = upsertSubHub({ ...vault, project: "Beta", title: "Routed child" });
+  assert.equal(frontmatterField(join(root, routed.card_path), "workspace"), betaWorkspace.replaceAll("\\", "/"));
+});
+
+test("unified numbering ignores legacy project modes for project, child, and inbox cards", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-unified-numbering-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, ".agentdeck", "state"), { recursive: true });
+  writeFileSync(
+    join(root, ".agentdeck", "state", "project-routing.local.json"),
+    JSON.stringify({
+      projectParent: "",
+      roots: { Legacy: root },
+      aliases: {},
+      codes: { Legacy: "lg" },
+    }),
+    "utf8",
+  );
+  writeFileSync(
+    join(root, ".agentdeck", "state", "card-policy.json"),
+    JSON.stringify({
+      numbering: {
+        prefix: "ad",
+        acceptedPrefixes: ["ah"],
+        defaultProjectMode: "sequential",
+        projectModes: { Legacy: "hash" },
+        inboxStyle: "sequential",
+        allowInitZero: false,
+      },
+    }),
+    "utf8",
+  );
+
+  const parent = reserveTaskCode(root, "legacy-parent", "Legacy", undefined, "8");
+  assert.equal(parent.code, "ad-lg.8");
+  const child = reserveTaskCode(root, "legacy-child", "Legacy", "legacy-parent");
+  assert.equal(child.code, "ad-lg.8.1");
+  assert.equal(child.parent, "ad-lg.8");
+  const topLevel = reserveTaskCode(root, "legacy-top", "Legacy");
+  assert.equal(topLevel.code, "ad-lg.9");
+  const inbox = reserveTaskCode(root, "legacy-inbox");
+  assert.match(inbox.code, /^ad-[a-z0-9]{4,5}$/);
+});
+
+test("task vault defaults to AGENTDECK_HUB_ROOT while explicit obsidian dir overrides it", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-hub-vault-"));
+  const previousHub = process.env.AGENTDECK_HUB_ROOT;
+  const previousObsidian = process.env.AGENTDECK_OBSIDIAN_DIR;
+  t.after(() => {
+    if (previousHub === undefined) delete process.env.AGENTDECK_HUB_ROOT;
+    else process.env.AGENTDECK_HUB_ROOT = previousHub;
+    if (previousObsidian === undefined) delete process.env.AGENTDECK_OBSIDIAN_DIR;
+    else process.env.AGENTDECK_OBSIDIAN_DIR = previousObsidian;
+    rmSync(root, { recursive: true, force: true });
+  });
+  delete process.env.AGENTDECK_OBSIDIAN_DIR;
+  process.env.AGENTDECK_HUB_ROOT = root;
+  mkdirSync(join(root, "Other Tasks"), { recursive: true });
+  writeFileSync(
+    join(root, "Other Tasks", "ad-al.1_VaultDefault.md"),
+    "---\ntask_id: task-hub-vault\ncode: ad-al.1\ntitle: Vault Default\nstatus: open\n---\n",
+    "utf8",
+  );
+  assert.equal(taskVault(join(root, "workspace-placeholder")), root);
+  assert.equal(resolveTaskId("ad-al.1"), "task-hub-vault");
+
+  const otherVault = join(root, "OtherVault");
+  mkdirSync(otherVault, { recursive: true });
+  process.env.AGENTDECK_OBSIDIAN_DIR = otherVault;
+  assert.equal(taskVault(root), otherVault);
+});
+
+test("the installed claim hook rejects a stale execution lease after conversion", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agentdeck-hub-claim-hook-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "Projects", "Alpha");
+  mkdirSync(dir, { recursive: true });
+  const card = join(dir, "ad-al.1_Branch.md");
+  const header = "---\ntask_id: old-task\ncode: ad-al.1\nstatus: in_progress\n";
+  writeFileSync(card, header + "---\n");
+  claimPaths({ projectRoot: root, obsidianDir: root, sourceRoot: root, taskRef: "ad-al.1",
+    paths: ["src/example.ts"], intent: "verify a legacy lease", agent: "claude", sessionId: "hook-session" });
+  writeFileSync(card, header + "ad_type: sub_hub\n---\n");
+  installClaimGuardScript(root);
+  const env = { ...process.env, AGENTDECK_HUB_ROOT: root, AGENTDECK_OBSIDIAN_DIR: root,
+    AGENTDECK_WORKSPACE_ROOT: root, AGENTDECK_AGENT: "claude", AGENTDECK_SESSION_ID: "hook-session" };
+  try {
+    execFileSync(process.execPath, [join(root, ".claude", "hooks", "agentdeck-claim-guard.mjs")], {
+      env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      input: JSON.stringify({ session_id: "hook-session", cwd: root, tool_input: { file_path: "src/example.ts" } }),
+    });
+    assert.fail("the stale coordinator lease should be rejected");
+  } catch (error) {
+    assert.equal((error as { status?: number }).status, 2);
+    assert.match(String((error as { stderr?: Buffer }).stderr), /coordinator card cannot hold a write lease/);
+  }
 });

@@ -61,40 +61,58 @@ function layoutLocalLabels(ctx, positions, { width, height, avoid, overview, anc
   ctx.textBaseline = 'alphabetic';
   const inset = LOCAL_FRAME_PADDING;
   for (const id of ids) {
-    if (!visible.has(id) || (!overview && !anchors.has(id) && labels.length >= 3)) continue;
+    if (!visible.has(id) || (!overview && !anchors.has(id) && labels.length >= LABEL_LIMIT)) continue;
     const point = positions[id];
     const { node, sx, sy, rPx, focal, hovered } = point;
-    const size = focal || hovered || node.kind === 'project_hub' ? 11 : 10.5;
+    const size = focal || hovered || node.kind === 'project_hub' ? 12 : 11.5;
     const cssFont = (focal || node.kind === 'project_hub' ? 500 : 400) + ' ' + size + 'px ' + font;
     ctx.font = cssFont;
-    const text = hovered ? node.label : node.code || node.label;
+    const text = node.code || node.label;
     if (!text) continue;
     for (const candidate of new Set([text, node.code].filter(Boolean))) {
       const metrics = ctx.measureText(candidate);
       const overhang = Math.max(0, metrics.actualBoundingBoxLeft || 0);
-      const w = overhang + Math.max(metrics.width, metrics.actualBoundingBoxRight || 0) + 4;
+      const marker = overview ? 9 : 0;
+      const w = marker + overhang + Math.max(metrics.width, metrics.actualBoundingBoxRight || 0) + 4;
       const ascent = Math.max(size - 1, metrics.actualBoundingBoxAscent || 0);
       const h = ascent + Math.max(2, metrics.actualBoundingBoxDescent || 0) + 2;
       if (w > width - 2 * inset) continue;
-      const gap = rPx + (focal ? 6 : 4);
+      const gap = rPx + (overview ? 7 : focal ? 6 : 4);
       const center = clamp(sx - w / 2, inset, width - inset - w);
       const placements = [
         [center, sy + gap], [center, sy - gap - h],
         [sx + gap, sy - h / 2], [sx - gap - w, sy - h / 2]
       ];
-      if (overview) placements.push([center, sy + gap + 8], [center, sy - gap - h - 8]);
+      if (overview) {
+        for (const extra of [8, 16, 24]) {
+          placements.push([center, sy + gap + extra], [center, sy - gap - h - extra]);
+        }
+      }
       const fits = ([left, top], occupied) => {
         const rect = { left, top, right: left + w, bottom: top + h };
         return left >= inset && top >= inset && rect.right <= width - inset && rect.bottom <= height - inset &&
           !graphLabelOverlaps(rect, avoid, 3, 3) && !graphLabelOverlaps(rect, labels, 3, 3) &&
           !occupied.some((star) => star !== point && circleOverlapsRect(star, rect));
       };
-      const slot = placements.find((pos) => fits(pos, obstacles)) ||
+      // Allow an extra gap around competing hubs, with a narrow-pane fallback.
+      const nearby = placements.slice();
+      if (overview) {
+        for (let dy = 32; dy < height / 2; dy += 8) {
+          placements.push([center, sy + gap + dy], [center, sy - gap - h - dy]);
+        }
+      }
+      const clear = overview && nearby.find(pos => {
+        if (!fits(pos, obstacles)) return false;
+        const [x, y] = pos;
+        const rect = { left: x - 9, right: x + w + 9, top: y - 7, bottom: y + h + 7 };
+        return !hubs.some(other => other !== point && circleOverlapsRect(other, rect));
+      });
+      const slot = clear || nearby.find((pos) => fits(pos, obstacles)) ||
         (overview && placements.find((pos) => fits(pos, hubs))) ||
         (focal && placements.find((pos) => fits(pos, obstacles.filter((star) => anchors.has(star.node.id)))));
       if (!slot) continue;
       const [left, top] = slot;
-      labels.push({ left, top, right: left + w, bottom: top + h, x: left + 2 + overhang,
+      labels.push({ left, top, right: left + w, bottom: top + h, x: left + 2 + marker + overhang,
         baseline: top + 1 + ascent, text: candidate, cssFont, point });
       break;
     }
@@ -171,6 +189,11 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       this.list.setAttribute('aria-label', this.strings.index);
       this.list.tabIndex = 0;
       this.listSignature = null;
+      this.summary = makeEl(doc, 'div', 'ad-local-summary');
+      this.search = makeEl(doc, 'input', 'ad-local-search');
+      this.search.type = 'search';
+      this.search.placeholder = this.lang === 'en' ? 'Filter by code or title' : '按短号或标题筛选';
+      this.search.setAttribute('aria-label', this.search.placeholder);
       this.readout = makeEl(doc, 'div', 'ad-local-graph-readout');
       this.readoutCode = makeEl(doc, 'button', 'ad-local-graph-code');
       this.readoutCode.type = 'button';
@@ -185,12 +208,13 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
         this.listOpen = !this.listOpen;
         this.setHover(null, false);
         this.updatePanel();
+        (this.listVisible ? this.search : this.canvas).focus({ preventScroll: true });
         this.app.workspace.requestSaveLayout?.();
         this.draw();
       });
       this.fitButton = this.addButton(row, 'maximize', '⊡', this.strings.fit, () => this.fit(true));
       this.addButton(row, 'git-fork', '↗', this.strings.locate, () => this.locate());
-      this.stage.append(this.canvas, this.empty, this.list, this.readout, this.controls);
+      this.stage.append(this.canvas, this.summary, this.search, this.empty, this.list, this.readout, this.controls);
       root.appendChild(this.stage);
       this.updatePanel();
 
@@ -207,6 +231,25 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       listen(this.readout, 'focusin', () => this.win.clearTimeout(this.hoverTimer));
       listen(this.readout, 'focusout', () => this.scheduleHoverClear());
       listen(this.readout, 'click', (event) => this.activateIndexItem(event));
+      listen(this.search, 'input', () => this.renderList(this.layout.rows));
+      listen(this.stage, 'keydown', (event) => {
+        if (!this.listVisible || event.isComposing) return;
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          event.preventDefault();
+          if (this.search.value) {
+            this.search.value = '';
+            this.renderList(this.layout.rows);
+            this.search.focus();
+          } else {
+            this.listButton.click();
+          }
+        } else if (event.target === this.search && event.key === 'Enter') {
+          event.preventDefault();
+          const first = this.list.querySelector('[data-node]');
+          if (first) void this.openNode(first.dataset.node, event.ctrlKey || event.metaKey);
+        }
+      });
       listen(this.list, 'click', (event) => this.activateIndexItem(event));
       listen(this.canvas, 'keydown', (event) => {
         if (event.key === 'Enter') void this.openNode(this.hoveredId || this.layout?.focusId, event.ctrlKey || event.metaKey);
@@ -247,7 +290,16 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       const listVisible = available && this.listOpen;
       const changed = this.listVisible !== listVisible;
       this.listVisible = listVisible;
-      this.list.hidden = !listVisible;
+      this.list.hidden = this.search.hidden = !listVisible;
+      if (this.listSource !== this.sourcePath) this.search.value = '';
+      this.summary.hidden = !this.layout?.frameBounds;
+      if (!this.summary.hidden) {
+        const en = this.lang === 'en';
+        const label = this.layout.kind === 'activity'
+          ? (en ? 'Projects' : '全部项目') + ' · ' + this.layout.galaxies.length
+          : (this.layout.kind === 'project' ? (en ? 'Branches' : '项目分支') : (en ? 'Related' : '关联笔记')) + ' · ' + this.layout.rows.length;
+        this.summary.textContent = label;
+      }
       this.canvas.hidden = listVisible;
       this.empty.hidden = listVisible || Boolean(this.layout?.frameBounds);
       this.listButton.hidden = !available;
@@ -270,13 +322,23 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
     }
 
     renderList(rows) {
-      const signature = JSON.stringify([this.sourcePath, rows]);
+      const query = this.search.value.trim().toLowerCase();
+      if (query) {
+        rows = rows.filter(({ code, title }) => [code, title].some(value => value?.toLowerCase().includes(query)));
+        this.summary.textContent = rows.length + ' / ' + this.layout.rows.length;
+      } else if (this.layout?.frameBounds) {
+        const project = this.layout.kind === 'project';
+        const label = this.lang === 'en' ? (project ? 'Branches' : 'Related') : (project ? '项目分支' : '关联笔记');
+        this.summary.textContent = label + ' · ' + rows.length;
+      }
+      const signature = JSON.stringify([this.sourcePath, query, rows]);
       if (signature === this.listSignature) return;
       this.listSignature = signature;
       const doc = this.list.ownerDocument;
       const active = this.list.contains(doc.activeElement) ? doc.activeElement : null;
       const activeId = active?.closest('[data-node]')?.dataset.node;
-      const scrollTop = this.listSource === this.sourcePath ? this.list.scrollTop : 0;
+      const scrollTop = this.listSource === this.sourcePath && query === this.listQuery ? this.list.scrollTop : 0;
+      this.listQuery = query;
       this.listSource = this.sourcePath;
       const fragment = doc.createDocumentFragment();
       let restoreFocus = null;
@@ -295,11 +357,11 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
         link.title = title || code;
         link.dataset.action = 'open';
         row.appendChild(link);
-        if (size !== undefined) row.appendChild(makeEl(doc, 'span', 'ad-local-graph-size', '· ' + size));
+        if (size > 1) row.appendChild(makeEl(doc, 'span', 'ad-local-graph-size', '· ' + size));
         if (id === activeId && active.dataset.action === 'open') restoreFocus = link;
         fragment.appendChild(row);
       }
-      if (!rows.length) fragment.appendChild(makeEl(doc, 'p', 'ad-local-graph-list-empty', this.strings.noRelations));
+      if (!rows.length) fragment.appendChild(makeEl(doc, 'p', 'ad-local-graph-list-empty', query ? (this.lang === 'en' ? 'No matches' : '没有匹配的关联笔记') : this.strings.noRelations));
       this.list.replaceChildren(fragment);
       this.list.scrollTop = scrollTop;
       restoreFocus?.focus({ preventScroll: true });
@@ -321,16 +383,21 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       const node = hover || this.layout?.nodes[this.layout?.focusId];
       this.readout.hidden = this.listVisible || !node || this.layout?.kind === 'activity';
       if (!node || this.readout.hidden) return;
-      const status = hover && (this.plugin.UI[this.lang].states[node.status] || this.strings.statuses[node.status] || node.status);
-      const state = status ? '· ' + status : '';
+      const hubStatus = this.lang === 'en' ? { active: 'Active', archived: 'Archived' } : { active: '统筹中', archived: '已归档' };
+      const status = node.kind === 'card' && (this.plugin.UI[this.lang].states[node.status] ||
+        this.strings.statuses[node.status] || hubStatus[node.status] || node.status);
+      const state = status || '';
       this.readoutCode.hidden = !node.code;
       this.readoutStatus.hidden = !state;
-      if (this.readoutId === node.id && this.readoutTitle.textContent === node.title &&
+      const short = node.code?.replace(/^[a-z]+-/i, '');
+      const title = short && node.title.toLowerCase().startsWith(short.toLowerCase() + ' ')
+        ? node.title.slice(short.length).trim() : node.title;
+      if (this.readoutId === node.id && this.readoutTitle.textContent === title &&
           this.readoutStatus.textContent === state && (!node.code || this.readoutCode.dataset.taskId === node.taskId)) return;
       if (this.readoutId !== node.id) this.readoutCode.classList.remove('is-copied');
       this.readoutId = node.id;
       if (node.code) this.configureCode(this.readoutCode, node.code, node.taskId);
-      this.readoutTitle.textContent = node.title;
+      this.readoutTitle.textContent = title;
       this.readoutTitle.title = node.title;
       this.readoutStatus.textContent = state;
       this.readoutStatus.title = status || '';
@@ -438,6 +505,7 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       if (this.dirty || !this.topology) {
         const items = collectGraphItems(this);
         this.topology = layoutEngine.buildGraphTopology(items, {
+          ...layoutEngine.historyOptions(this.plugin?.settings, 'local'),
           preset: this.graphPreset, lang: this.lang, dbTasksByPath: this.dbTasksByPath, dbTasksById: this.dbTasksById
         });
         this.scene = null;
@@ -485,7 +553,13 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       else this.draw();
     }
 
-    fittedCamera() { return layoutEngine.fitLocalCamera(this.layout, this.width, this.height); }
+    fittedCamera() {
+      // Keep the fitted stars between the toolbar and the two-line caption.
+      const overview = this.layout.kind === 'activity';
+      const camera = layoutEngine.fitLocalCamera(this.layout, this.width, Math.max(1, this.height - (overview ? 44 : 82)));
+      camera.y -= (overview ? 22 : -6) / camera.zoom;
+      return camera;
+    }
 
     fit(animate) {
       this.manuallyMoved = false;
@@ -574,7 +648,7 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       }
       const positions = overview ? separateOverviewStars(projected) : projected;
       const stageRect = this.stage.getBoundingClientRect();
-      const avoid = [this.controls, this.readout].filter((element) => !element.hidden).map((element) => {
+      const avoid = [this.controls, this.summary, this.readout].filter((element) => !element.hidden).map((element) => {
         const { left, right, top, bottom } = element.getBoundingClientRect();
         return { left: left - stageRect.left, right: right - stageRect.left,
           top: top - stageRect.top, bottom: bottom - stageRect.top };
@@ -611,7 +685,28 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
         ctx.beginPath();
         ctx.arc(sx, sy, rPx, 0, 2 * Math.PI);
         ctx.fill();
+        if (node.kind === 'project_hub' && !hovered) {
+          ctx.strokeStyle = withAlpha(color, 0.36);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx + 3, 0, 2 * Math.PI);
+          ctx.stroke();
+        }
+        if (focal || hovered) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx, 0, 2 * Math.PI);
+          ctx.strokeStyle = theme.bg;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx + 3, 0, 2 * Math.PI);
+          ctx.strokeStyle = theme.dark ? theme.text : color;
+          ctx.lineWidth = 1.35;
+          ctx.stroke();
+        }
         if (focal && theme.dark) {
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx, 0, 2 * Math.PI);
           ctx.globalAlpha = opacity * (0.17 + 0.037 * pulse);
           ctx.fillStyle = '#fff';
           ctx.fill();
@@ -621,9 +716,31 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       ctx.shadowBlur = 3;
       for (const label of labels) {
         const { focal, hovered, opacity, node } = label.point;
-        ctx.globalAlpha = Math.min(1, opacity * (focal || hovered || node.kind === 'project_hub' ? 0.93 : 0.78));
+        ctx.globalAlpha = Math.min(1, opacity * (focal || hovered || node.kind === 'project_hub' ? 1 : 0.92));
+        if (overview) {
+          const mid = (label.top + label.bottom) / 2;
+          const color = node.color || theme.muted;
+          const tx = clamp(label.point.sx, label.left, label.right);
+          const ty = clamp(label.point.sy, label.top, label.bottom);
+          if (Math.hypot(tx - label.point.sx, ty - label.point.sy) > label.point.rPx + 10) {
+            ctx.strokeStyle = withAlpha(color, 0.65);
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(label.point.sx, label.point.sy);
+            ctx.lineTo(tx, ty);
+            ctx.stroke();
+          }
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.arc(label.left + 5, mid, 2.75, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.font = label.cssFont;
-        ctx.fillStyle = focal || hovered || node.kind === 'project_hub' ? theme.text : theme.muted;
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = withAlpha(theme.bg, 0.88);
+        ctx.strokeText(label.text, label.x, label.baseline);
+        ctx.fillStyle = theme.text;
         ctx.fillText(label.text, label.x, label.baseline);
       }
       ctx.shadowBlur = 0;
@@ -665,6 +782,7 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
         const b = positions[edge.target];
         if (!a || !b || (a.sx === b.sx && a.sy === b.sy)) continue;
         const hovered = a.hovered || b.hovered;
+        const direct = edge.source === focusId || edge.target === focusId;
         const lateral = edge.relation === 'depends_on' || edge.relation === 'derived_from';
         const color = a.node.color || theme.muted;
         ctx.globalAlpha = Math.min(a.opacity, b.opacity) * (edge.opacity ?? 1);
@@ -673,11 +791,11 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
         else {
           const gradient = ctx.createLinearGradient(a.sx, a.sy, b.sx, b.sy);
           gradient.addColorStop(0, withAlpha(color, hovered ? 0.65 : 0.5));
-          gradient.addColorStop(0.58, withAlpha(color, hovered ? 0.31 : 0.22));
-          gradient.addColorStop(1, withAlpha(b.node.color || color, 0.035));
+          gradient.addColorStop(0.58, withAlpha(color, hovered ? 0.78 : direct ? 0.56 : 0.31));
+          gradient.addColorStop(1, withAlpha(b.node.color || color, hovered ? 0.65 : direct ? 0.36 : 0.12));
           ctx.strokeStyle = gradient;
         }
-        ctx.lineWidth = hovered ? 0.95 : lateral ? 0.75 : clamp((edge.width || 1) * 0.43, 0.55, 0.82);
+        ctx.lineWidth = hovered ? 1.65 : direct ? 1.1 : lateral ? 0.85 : clamp((edge.width || 1) * 0.43, 0.55, 0.82);
         ctx.beginPath();
         ctx.moveTo(a.sx, a.sy);
         ctx.lineTo(b.sx, b.sy);
@@ -826,7 +944,7 @@ function createLocalGraphViewClass({ ItemView, TFile, setIcon, Notice, layoutEng
       this.containerEl.classList.remove('ad-graph-host');
       this.contentEl.classList.remove('ad-graph', 'ad-local-graph');
       this.contentEl.replaceChildren();
-      this.canvas = this.ctx = this.stage = this.readout = this.list = null;
+      this.canvas = this.ctx = this.stage = this.readout = this.list = this.search = this.summary = null;
       this.visible = false;
     }
   };

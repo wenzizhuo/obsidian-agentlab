@@ -1,5 +1,7 @@
-import { existsSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { taskHistory } from "../core/history.js";
+import { resumeTask } from "../core/resume.js";
+import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -70,6 +72,15 @@ const sessionParameter = z.string().trim().min(1).max(256).optional().describe(
 const currentTask = currentTaskId ? getTask(currentTaskId, projectRoot) : undefined;
 const sourceRoot = currentTask?.sourceRoot ?? workspaceRoot;
 
+function assertManagedChild(taskId: string) {
+  if (!currentTaskId) return;
+  const owner = getTask(currentTaskId, projectRoot);
+  const target = getTask(taskId, projectRoot);
+  if (owner.status !== "running" || target.parentId !== owner.id) {
+    throw new Error("Worker control is limited to its direct children.");
+  }
+}
+
 function toolReply(text: string, relatedTaskId?: string) {
   const notices = takePendingNotices({
     projectRoot,
@@ -101,7 +112,7 @@ function taskStatusText(task: AgentDeckTask): string {
     lines.push(`Changed files: ${task.changedFiles.join(", ")}`);
   }
   lines.push(`Scope: ${describeScope(task.scope)}`);
-  lines.push(`Model tier: ${task.modelOverride ? "explicit model" : task.modelTier ?? "agent default"}${task.modelTierReason ? ` (${task.modelTierReason})` : ""}`);
+  lines.push(`Model tier: ${task.modelTier ?? (task.modelTierReason?.startsWith("explicit model") ? "explicit model" : "agent default")}${task.modelTierReason ? ` (${task.modelTierReason})` : ""}`);
   if (task.observedModel || task.modelOverride) {
     lines.push(`Model: ${task.observedModel ?? task.modelOverride}`);
   }
@@ -122,9 +133,20 @@ function taskStatusText(task: AgentDeckTask): string {
   return lines.join("\n");
 }
 
+function runtimeDigest() {
+  const hash = createHash("sha256");
+  for (const file of ["server.ts", "../core/claims.ts", "../core/card-policy.ts", "../core/history.ts", "../core/resume.ts",
+    "../core/task-notes.ts", "../core/tasks.ts", "../core/database.ts", "../../../status-contract.json"]) {
+    hash.update(file).update(readFileSync(new URL(file, import.meta.url)));
+  }
+  return hash.digest("hex");
+}
+
+const loaded = runtimeDigest();
+const version = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")).version;
 const server = new McpServer({
   name: "agentdeck",
-  version: "0.1.0",
+  version,
 });
 
 server.registerTool(
@@ -141,7 +163,12 @@ server.registerTool(
       name: z.string().min(1).describe("Name to greet"),
     },
   },
-  async ({ name }) => toolReply(`pong from Deck Core, hello ${name}`),
+  async ({ name }) => {
+    if (name !== "agentdeck:runtime") return toolReply("pong from Deck Core, hello " + name);
+    const disk = runtimeDigest();
+    return toolReply(JSON.stringify({ version, entry: import.meta.url, pid: process.pid,
+      loaded, disk, reloadRequired: loaded !== disk }));
+  },
 );
 
 server.registerTool(
@@ -331,7 +358,12 @@ server.registerTool(
   },
   async ({ paths, intent, ttlSeconds, sessionId, taskId, taskRef, trivial }) => {
     const session = sessionId ?? nativeSession ?? connectionId;
+    if (currentTaskId && (currentTask?.permission === "read-only" ||
+        (taskId && taskId !== currentTaskId) || taskRef || trivial)) {
+      throw new Error("A worker can only claim for its assigned task.");
+    }
     const claims = claimPaths({
+      interactive: !currentTaskId,
       agent: currentAgent,
       taskId: taskId ?? currentTaskId,
       taskRef,
@@ -405,7 +437,10 @@ server.registerTool(
       projectRoot,
       keepScope: true,
     });
-    return toolReply(`Released ${count} claim${count === 1 ? "" : "s"}.`);
+    const hint = count || !paths?.length ? "" : currentTaskId
+      ? " Delegated scope stays reserved until task completion."
+      : " No matching lease in this workspace. Check sessionId, task workspace, paths and expiry.";
+    return toolReply(`Released ${count} claim${count === 1 ? "" : "s"}.${hint}`);
   },
 );
 
@@ -450,7 +485,7 @@ server.registerTool(
         .optional()
         .describe("Optional short human-readable task title for the Obsidian task note."),
       parent: z.string().trim().min(1).optional().describe("Parent task code, card path, or Deck Core task ID."),
-      code: z.string().trim().min(1).optional().describe("Explicit project card code (e.g. .0 or a numbered code for a configured prefix); not valid with parent."),
+      code: z.string().trim().min(1).optional().describe("Explicit project card code (e.g. .0 or a numbered code for a configured prefix); use standaloneCard for numbered children."),
       permission: z
         .enum(["read-only", "workspace-write"])
         .optional()
@@ -471,6 +506,7 @@ server.registerTool(
         .describe(
           "Optional limit on fresh tokens (new input plus output) across all runs of this task, including follow-ups and reassignments.",
         ),
+      requestId: z.string().trim().min(1).max(160).optional().describe("Reuse for retries of this delegation."),
       tier: z
         .enum(["fast", "balanced", "strong", "auto", "default"])
         .optional()
@@ -492,7 +528,7 @@ server.registerTool(
       ...allowanceOverrideSchema,
     },
   },
-  async ({ agent, task, workspace, project, title, parent, code, permission, scope, budgetTokens, tier, model, noCard, standaloneCard, reworkOf, overrideAllowance, allowanceOverrideReason }) => {
+  async ({ agent, task, requestId, workspace, project, title, parent, code, permission, scope, budgetTokens, tier, model, noCard, standaloneCard, reworkOf, overrideAllowance, allowanceOverrideReason }) => {
     const adapter = getAgentAdapter(agent);
     const fallbackWorkspace =
       adapter.sessionWorkspace &&
@@ -509,6 +545,8 @@ server.registerTool(
       permission,
       scope,
       projectName: project,
+      parentRef: parent ?? currentTaskId,
+      createsChildCard: !(noCard ?? ((parent ?? currentTaskId) ? !standaloneCard : false)),
       overrideAllowance,
       allowanceOverrideReason,
       skipQuotaCheck: !overrideAllowance && process.env.AGENTDECK_SKIP_PREFLIGHT_QUOTA === "1",
@@ -517,6 +555,7 @@ server.registerTool(
       throw new Error(formatPreflightFailure(preflight));
     }
     const delegated = delegateTask({
+      requestId,
       agent,
       prompt: task,
       projectRoot,
@@ -551,7 +590,7 @@ server.registerTool(
 server.registerTool(
   "status",
   {
-    description: "Read the current state and result of a delegated task.",
+    description: "For card takeover use view=resume. Otherwise read delegated task state and result.",
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
@@ -560,9 +599,17 @@ server.registerTool(
     },
     inputSchema: {
       taskId: z.string().trim().min(1).describe("Task code, card path, or Deck Core task ID"),
+      view: z.enum(["resume","history","artifacts"]).optional(),
+      search: z.string().min(1).optional(),
+      offset: z.number().int().nonnegative().optional(),
     },
   },
-  async ({ taskId }) => {
+  async ({ taskId, view, search, offset = 0 }) => {
+    if (view === "history" || view === "artifacts") {
+      const body = taskHistory(taskId,projectRoot,search,view === "artifacts");
+      return toolReply(JSON.stringify({text:body.slice(offset,offset+8000),next:body.length>offset+8000 ? offset+8000 : null}),taskId);
+    }
+    if (view === "resume") return toolReply(JSON.stringify(resumeTask(taskId, projectRoot)), taskId);
     const task = getTask(taskId, projectRoot);
     return toolReply(taskStatusText(task), task.id);
   },
@@ -620,6 +667,7 @@ server.registerTool(
     },
   },
   async ({ taskId, message }) => {
+    assertManagedChild(taskId);
     const task = replyToTask(taskId, message, { projectRoot });
     return toolReply(
       `Follow-up queued for ${task.id} in session ${task.sessionId}. Status: ${task.status}.`,
@@ -643,6 +691,7 @@ server.registerTool(
     },
   },
   async ({ taskId }) => {
+    assertManagedChild(taskId);
     const task = cancelTask(taskId, projectRoot);
     return toolReply(`Cancelled ${task.id}. Status: ${task.status}.`, task.id);
   },
@@ -698,6 +747,7 @@ server.registerTool(
     },
   },
   async ({ taskId, agent, model, overrideAllowance, allowanceOverrideReason }) => {
+    assertManagedChild(taskId);
     const task = await reassignTask(taskId, {
       projectRoot, agent, model, overrideAllowance, allowanceOverrideReason, callerAgent: currentAgent,
     });

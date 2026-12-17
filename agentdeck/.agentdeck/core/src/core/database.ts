@@ -7,7 +7,7 @@ const schemaPath = fileURLToPath(
   new URL("../db/schema.sql", import.meta.url),
 );
 const schema = readFileSync(schemaPath, "utf8");
-const schemaVersion = 26;
+const schemaVersion = 29;
 
 export interface AgentDeckPaths {
   root: string;
@@ -41,6 +41,8 @@ const taskColumns: Record<string, string> = {
   model_override: "TEXT",
   observed_model: "TEXT",
   effort: "TEXT",
+  created_by: "TEXT",
+  updated_by: "TEXT",
   project_name: "TEXT",
   title: "TEXT",
   permission: "TEXT",
@@ -81,7 +83,9 @@ function databaseVersion(database: DatabaseSync): number {
 }
 
 function migrateExistingDatabase(database: DatabaseSync): void {
-  if (databaseVersion(database) >= schemaVersion) return;
+  const version = databaseVersion(database);
+  if (version > schemaVersion) throw new Error("Newer AgentDeck database schema " + version + ". Upgrade before writing.");
+  if (version === schemaVersion) return;
 
   // Recheck the version after taking the write lock: another process may have
   // migrated the database while this connection waited.
@@ -89,7 +93,9 @@ function migrateExistingDatabase(database: DatabaseSync): void {
   try {
     database.exec("BEGIN IMMEDIATE");
     try {
-      if (databaseVersion(database) < schemaVersion) {
+      const lockedVersion = databaseVersion(database);
+      if (lockedVersion > schemaVersion) throw new Error("Newer AgentDeck database schema " + lockedVersion);
+      if (lockedVersion < schemaVersion) {
         database.exec(schema);
         const columns = database.prepare("PRAGMA table_info(tasks)").all();
         const existing = new Set(columns.map((column) => column.name));
@@ -106,6 +112,9 @@ function migrateExistingDatabase(database: DatabaseSync): void {
         if (!existingClaimCols.has("card_ref")) {
           database.exec("ALTER TABLE claims ADD COLUMN card_ref TEXT");
         }
+        if (!existingClaimCols.has("execution_run_id")) {
+          database.exec("ALTER TABLE claims ADD COLUMN execution_run_id INTEGER");
+        }
         const historyCols = database.prepare("PRAGMA table_info(claim_history)").all();
         if (!historyCols.some((column) => column.name === "card_ref")) {
           database.exec("ALTER TABLE claim_history ADD COLUMN card_ref TEXT");
@@ -114,7 +123,9 @@ function migrateExistingDatabase(database: DatabaseSync): void {
         database.exec(schema);
         const runCols = database.prepare("PRAGMA table_info(task_runs)").all();
         const existingRunCols = new Set(runCols.map((column) => column.name));
-        for (const [name, definition] of [["model", "TEXT"], ["effort", "TEXT"], ["model_tier", "TEXT"]] as const) {
+        for (const [name, definition] of [["model", "TEXT"], ["effort", "TEXT"], ["model_tier", "TEXT"],
+          ["effective_prompt", "TEXT"], ["execution_kind", "TEXT"], ["session_id", "TEXT"],
+          ["last_activity_at", "TEXT"], ["agent_reply", "TEXT"], ["transfer_reason", "TEXT"]] as const) {
           if (!existingRunCols.has(name)) {
             database.exec(`ALTER TABLE task_runs ADD COLUMN ${name} ${definition}`);
           }

@@ -45,7 +45,6 @@ def load_routes(root: Path | None = None, state_dir: Path | None = None) -> dict
 ROUTES = load_routes()
 FORMAT = json.loads(Path(__file__).with_name("card-code-format.json").read_text(encoding="utf-8"))
 DEFAULT_NUMBERING = FORMAT["defaults"]
-PROJECT_MODES = ("hierarchical", "sequential", "hash")
 
 
 def state_path(root):
@@ -72,18 +71,12 @@ def load_numbering(root, state_dir=None):
 
     prefix = raw.get("prefix")
     accepted = raw.get("acceptedPrefixes")
-    mode = raw.get("defaultProjectMode")
-    modes = raw.get("projectModes")
-    inbox = raw.get("inboxStyle")
     zero = raw.get("allowInitZero")
+    # Legacy defaultProjectMode / projectModes / inboxStyle fields are silently ignored.
     return {
         "prefix": prefix.lower() if valid_prefix(prefix) else DEFAULT_NUMBERING["prefix"],
         "acceptedPrefixes": [item.lower() for item in accepted if valid_prefix(item)]
             if isinstance(accepted, list) else DEFAULT_NUMBERING["acceptedPrefixes"],
-        "defaultProjectMode": mode if mode in PROJECT_MODES else DEFAULT_NUMBERING["defaultProjectMode"],
-        "projectModes": {key: value for key, value in modes.items() if value in PROJECT_MODES}
-            if isinstance(modes, dict) else {},
-        "inboxStyle": inbox if inbox in ("hash", "sequential") else DEFAULT_NUMBERING["inboxStyle"],
         "allowInitZero": zero if isinstance(zero, bool) else DEFAULT_NUMBERING["allowInitZero"],
     }
 
@@ -181,25 +174,90 @@ def values(data, key):
     return [value] if isinstance(value, str) and value else []
 
 
-def card_files(root):
-    for folder in CARD_FOLDERS:
-        base = root / folder
+def native_file_path(path: Path) -> Path:
+    """Use Windows extended paths for file operations in nested worktrees."""
+    if os.name != "nt":
+        return path
+    absolute = os.path.abspath(path)
+    extended = "\\\\?\\"
+    if len(absolute) < 240 or absolute.startswith(extended):
+        return path
+    if absolute.startswith("\\\\"):
+        return Path(extended + "UNC\\" + absolute[2:])
+    return Path(extended + absolute)
+
+
+def _entries(root):
+    def walk(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    yield from walk(entry.path)
+                elif entry.name.lower().endswith(".md") and entry.is_file(follow_symlinks=False):
+                    yield entry
+    for name in CARD_FOLDERS:
+        base = root / name
         if base.is_symlink() or getattr(base, "is_junction", lambda: False)():
             raise ValueError(f"任务目录指向库外：{base}")
-        for location, dirs, names in os.walk(base):
-            directory = Path(location)
-            dirs[:] = [name for name in dirs if not (directory / name).is_symlink()
-                       and not getattr(directory / name, "is_junction", lambda: False)()]
-            for name in names:
-                path = directory / name
-                if path.suffix.lower() == ".md" and not path.is_symlink():
-                    yield path
+        if base.is_dir():
+            yield from walk(base)
+
+
+def card_files(root):
+    for entry in _entries(root):
+        yield Path(entry.path)
+
+
+# Optional derived hints inside the existing ledger. Never use these to allocate
+# numbers. Every lookup enumerates the current tree, including new/renamed files.
+_HINT_KEYS = ("task_id", "code", "aliases", "parent", "project", "legacy_path",
+              "legacy_paths", "legacy_name", "initial_card", "ad_type")
+
+
+def _stamp(entry):
+    st = entry.stat(follow_symlinks=False)
+    return f"1:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{getattr(st,'st_birthtime_ns',0)}:{st.st_ino}"
+
+
+def _signature(path, stamp, payload):
+    return hashlib.sha256((path + "\0" + stamp + "\0" + payload).encode()).hexdigest()
+
+
+def valid_hint(path, stamp, payload, digest):
+    return (isinstance(stamp, str) and isinstance(payload, str)
+            and digest == _signature(path, stamp, payload))
+
+
+def _lookup_headers(root, hints):
+    for entry in _entries(root):
+        path = Path(entry.path)
+        rel = path.relative_to(root).as_posix()
+        if rel in hints:
+            stamp, payload, digest = hints[rel]
+            try:
+                if stamp == _stamp(entry) and valid_hint(rel, stamp, payload, digest):
+                    cached = json.loads(payload)
+                    if isinstance(cached, dict):
+                        yield path, rel, cached
+                        continue
+            except (ValueError, FileNotFoundError):
+                pass
+        yield path, rel, read_header(path)
+
+
+def parent_key(value):
+    return value.strip("[]").split("|", 1)[0].replace("\\", "/").removesuffix(".md").casefold()
 
 
 def read_header(path):
     try:
-        with path.open(encoding="utf-8") as file:
-            return metadata(file.read(65536))
+        with native_file_path(path).open(encoding="utf-8") as file:
+            text = file.read(65537)
+            if len(text) == 65537 and text.startswith(("---", "\ufeff---")) and not HEADER.match(text[:-1]):
+                text += file.read()
+            return metadata(text)
     except FileNotFoundError:
         return {}
 
@@ -232,6 +290,7 @@ def registry(root, *, preview=False):
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
                 source.backup(db)
         db.executescript(SCHEMA)
+        db.execute("CREATE TEMP TABLE live_hubs (project TEXT, code TEXT, task_id TEXT)")
         db.execute("BEGIN IMMEDIATE")
         yield db
         db.commit()
@@ -246,15 +305,44 @@ def remember(db, code, identity):
     db.execute("INSERT OR IGNORE INTO issued_code VALUES (?, ?)", (code, identity))
 
 
+def _scan_headers(root, cold):
+    """Only overlap first opens on a cold Windows ledger. Keep SQL on the caller."""
+    def read(entry):
+        path = Path(entry.path)
+        try:
+            stamp = _stamp(entry)
+        except FileNotFoundError:
+            return None
+        data = read_header(path)
+        if data or path.is_file():
+            return path, stamp, data
+
+    entries = _entries(root)
+    if not cold or os.name != "nt":
+        yield from filter(None, map(read, entries))
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import islice
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        while batch := list(islice(entries, 128)):
+            yield from filter(None, pool.map(read, batch))
+
+
 def sync_disk(db, root, numbering=None):
     pattern = code_pattern(numbering or load_numbering(root))
     imported = []
-    for path in card_files(root):
+    db.execute("CREATE TABLE IF NOT EXISTS lookup_hint (path TEXT PRIMARY KEY, stamp TEXT, data TEXT, digest TEXT)")
+    prior = {path: digest if valid_hint(path, stamp, payload, digest) else None
+             for path, stamp, payload, digest in db.execute("SELECT path, stamp, data, digest FROM lookup_hint")}
+    changed = []
+    for path, stamp, data in _scan_headers(root, cold=not prior):
         prefix = filename_code(path, pattern)
-        data = read_header(path)
-        if not data and not path.is_file():
-            continue
-        identity = data.get("task_id") or path.relative_to(root).as_posix()
+        rel = path.relative_to(root).as_posix()
+        payload = json.dumps({k: data[k] for k in _HINT_KEYS if k in data}, ensure_ascii=False, separators=(",", ":"))
+        digest = _signature(rel, stamp, payload)
+        if prior.pop(rel, None) != digest:
+            changed.append((rel, stamp, payload, digest))
+        identity = data.get("task_id") or rel
         code = data.get("code") or prefix
         if not isinstance(code, str) or not pattern.fullmatch(code):
             continue
@@ -262,6 +350,15 @@ def sync_disk(db, root, numbering=None):
             if isinstance(alias, str) and pattern.fullmatch(alias):
                 remember(db, alias.lower(), identity)
         imported.append((path, data, identity, code))
+    db.executemany("INSERT OR REPLACE INTO lookup_hint VALUES (?, ?, ?, ?)", changed)
+    db.executemany("DELETE FROM lookup_hint WHERE path=?", ((p,) for p in prior))
+    # The persistent registry includes retired numbers. Only a live same-project
+    # coordinator may be inferred, and only during a fresh numbered reservation.
+    db.execute("DELETE FROM live_hubs")
+    db.executemany("INSERT INTO live_hubs VALUES (?, ?, ?)", (
+        (card_project(root, path, data), code.lower(), identity)
+        for path, data, identity, code in imported
+        if data.get("ad_type") == "sub_hub" and data.get("task_id")))
     for path, data, identity, code in imported:
         parent = data.get("parent")
         parent_id = db.execute("SELECT task_id FROM issued_code WHERE code = ?", (str(parent).lower(),)).fetchone()
@@ -393,7 +490,7 @@ def is_hash_code(code):
     )
 
 
-def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_code="", numbering=None):
+def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_code="", numbering=None, allow_renumber=False, project_root=False):
     numbering = numbering or DEFAULT_NUMBERING
     register_project_codes(db)
     project = ROUTES["aliases"].get(project, project)
@@ -402,17 +499,36 @@ def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_cod
     requested = ""
     suffix = None
     if raw_explicit:
-        if not project or parent_id:
-            raise ValueError("--code requires a project and cannot be combined with a parent card.")
+        if not project:
+            raise ValueError("--code requires a project.")
         stem = project_code(db, project)
         suffix = explicit_card_code(raw_explicit, stem, numbering)
         requested = prefix + stem + "." + suffix
     row = db.execute("SELECT code, project, parent_id FROM card_identity WHERE task_id = ?", (identity,)).fetchone()
+    if requested and parent_id:
+        target = db.execute("SELECT project FROM card_identity WHERE task_id=?", (parent_id,)).fetchone()
+        if parent_id == identity or not target or target[0] != project:
+            raise ValueError("A numbered parent must be a different card in the same project.")
+        if row and row[2] != parent_id:
+            raise ValueError("Use an explicit relationship update to change an existing parent.")
+    if requested and not row and not parent_id and not project_root and "." in suffix:
+        candidate = requested.rsplit(".", 1)[0]
+        while candidate != prefix + stem:
+            matches = db.execute("SELECT task_id FROM live_hubs WHERE project=? AND code=?",
+                                 (project, candidate)).fetchall()
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous coordinator {candidate}; specify --parent.")
+            if matches:
+                parent_id = matches[0][0]
+                break
+            candidate = candidate.rsplit(".", 1)[0]
     if row and requested and requested not in issued(db, identity):
-        can_recode = is_hash_code(row[0]) and (not row[1] or row[1] == project)
+        can_recode = (allow_renumber or is_hash_code(row[0])) and (not row[1] or row[1] == project)
         if not can_recode:
             raise ValueError(f"任务已有短号 {row[0]}，不能改为 {requested}。")
     if requested and row and row[0] == requested:
+        project_number(db, project, stem, suffix)
+        parent_id = parent_id or row[2]
         parent = db.execute("SELECT code FROM card_identity WHERE task_id = ?", (parent_id,)).fetchone() if parent_id else None
         return {"code": row[0], "aliases": [alias for alias in issued(db, identity) if alias != row[0]],
                 "parent": parent[0] if parent else None}
@@ -428,13 +544,12 @@ def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_cod
         raise ValueError(f"父任务尚无短号：{parent_id}。请先迁移或生成父卡。")
     if parent and not project:
         project = parent[1] or ""
-    mode = numbering["projectModes"].get(project, numbering["defaultProjectMode"])
     if requested:
         code = requested
         project_number(db, project, stem, suffix)
     elif row and (parent_id or row[1] or not project):
         code = row[0]
-    elif parent and (not project or mode == "hierarchical"):
+    elif parent:
         stem = parent[0].partition("-")[2]
         stems = [code.partition("-")[2] + "." for code in issued(db, parent_id)]
         children = (row[0] for row in db.execute("SELECT code FROM issued_code WHERE code LIKE '%.%'"))
@@ -442,13 +557,7 @@ def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_cod
         code = f"{prefix}{stem}.{number}"
     elif project:
         stem = project_code(db, project)
-        if mode == "hash":
-            code = hashed_code(db, f"{prefix}{stem}.", seed or identity)
-        else:
-            code = f"{prefix}{stem}.{project_number(db, project, stem)}"
-    elif numbering["inboxStyle"] == "sequential":
-        history = (row[0] for row in db.execute("SELECT code FROM issued_code WHERE code NOT LIKE '%.%'"))
-        code = prefix + str(next_number(db, "inbox", history, [""]))
+        code = f"{prefix}{stem}.{project_number(db, project, stem)}"
     else:
         code = hashed_code(db, prefix, seed or identity)
     remember(db, code, identity)
@@ -459,8 +568,8 @@ def reserve(db, identity, project="", *, parent_id=None, seed=None, explicit_cod
             "parent": parent[0] if parent else None}
 
 
-def lookup(root, reference, *, state_dir=None, numbering=None):
-    ref = reference.replace("\\", "/")
+def lookup(root, reference, *, state_dir=None, numbering=None, _fresh=False):
+    ref = reference.replace("\\", "/").removeprefix("[[").removesuffix("]]").split("|", 1)[0]
     root = root.resolve()
     ref_path = Path(ref)
     if ref_path.is_absolute():
@@ -473,25 +582,30 @@ def lookup(root, reference, *, state_dir=None, numbering=None):
     identity = None
     database = registry_path(root)
     lineage = {}
+    hints = {}
     if database.is_file():
         with closing(sqlite3.connect(Path(str(database).removeprefix("\\\\?\\")).as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+            db.execute("BEGIN")
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='issued_code'").fetchone():
                 row = db.execute("SELECT task_id FROM issued_code WHERE code = ?", (ref.lower(),)).fetchone()
                 identity = row[0] if row else None
                 lineage = dict(db.execute("SELECT task_id, parent_id FROM card_identity"))
+                if not _fresh and db.execute("SELECT 1 FROM sqlite_master WHERE name='lookup_hint'").fetchone():
+                    hints = {p: (s, v, d) for p, s, v, d in db.execute("SELECT path, stamp, data, digest FROM lookup_hint")}
     matches = []
     parents = {}
     card_codes = {}
-    for card in card_files(root):
-        relative = card.relative_to(root).as_posix()
-        data = read_header(card)
-        code = data.get("code") or filename_code(card, pattern)
+    for card, relative, data in _lookup_headers(root, hints):
+        prefix = filename_code(card, pattern)
+        code = data.get("code") or prefix
         task_id = data.get("task_id") or relative
         parent_ref = data.get("parent")
         if isinstance(parent_ref, str) and parent_ref:
-            parents[task_id] = parent_ref.casefold()
-        identifiers = [task_id, code, filename_code(card, pattern), *values(data, "aliases")]
-        card_codes.update((item.casefold(), task_id) for item in identifiers if isinstance(item, str) and item)
+            parents[task_id] = parent_key(parent_ref)
+        elif data.get("task_id"):
+            parents[task_id] = None
+        identifiers = [task_id, code, prefix, *values(data, "aliases")]
+        card_codes.update((item.casefold(), task_id) for item in [*identifiers, card.stem, relative[:-3]] if isinstance(item, str) and item)
         prior_paths = [*values(data, "legacy_path"), *values(data, "legacy_paths"), *values(data, "initial_card")]
         if scoped:
             choices = [relative, *prior_paths]
@@ -501,17 +615,29 @@ def lookup(root, reference, *, state_dir=None, numbering=None):
                 or (not short and not ref.lower().endswith(".md")
                     and ref.casefold() in {p.removesuffix(".md").casefold() for p in choices if isinstance(p, str)})
                 or (not scoped and identity and identity == data.get("task_id"))):
+            matched_header = {k: data[k] for k in _HINT_KEYS if k in data}
             matches.append((task_id, {"path": str(card), "task_id": data.get("task_id"), "code": code,
                                       "project": card_project(root, card, data)}))
     if len(matches) > 1:
         raise ValueError(f"任务引用不唯一：{reference}")
     if not matches:
+        # A same-length edit may restore an old mtime, notably on Windows.
+        if hints:
+            return lookup(root, reference, state_dir=state_dir, numbering=numbering, _fresh=True)
         return None
     task_id, result = matches[0]
+    # Never return a stale target, even after a tool restores file timestamps.
+    selected = Path(result["path"])
+    if selected.relative_to(root).as_posix() in hints:
+        current = read_header(selected)
+        actual = {k: current[k] for k in _HINT_KEYS if k in current}
+        if not selected.is_file() or actual != matched_header:
+            return lookup(root, reference, state_dir=state_dir, numbering=numbering, _fresh=True)
     depth = 1
     seen = {task_id}
     current = task_id
-    while parent := (lineage.get(current) or card_codes.get(parents.get(current))):
+    # Current frontmatter owns hierarchy. A prior parent may still be in the ledger.
+    while parent := (card_codes.get(parents.get(current)) if current in parents else lineage.get(current)):
         if parent in seen:
             raise ValueError(f"Cyclic card lineage for {reference!r}.")
         seen.add(parent)
@@ -534,6 +660,7 @@ def main():
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--project", default="")
     parser.add_argument("--parent-id")
+    parser.add_argument("--project-root-parent", action="store_true")
     parser.add_argument("--code", default="", help="Project .0 or a numbered code for a configured project prefix")
     args = parser.parse_args()
     root = args.root.resolve()
@@ -545,7 +672,7 @@ def main():
     else:
         with registry(root) as db:
             sync_disk(db, root, numbering)
-            result = reserve(db, args.value, args.project, parent_id=args.parent_id, explicit_code=args.code, numbering=numbering)
+            result = reserve(db, args.value, args.project, parent_id=args.parent_id, explicit_code=args.code, numbering=numbering, project_root=args.project_root_parent)
     print(json.dumps(result, ensure_ascii=False))
 
 

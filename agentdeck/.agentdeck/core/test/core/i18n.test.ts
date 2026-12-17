@@ -80,7 +80,9 @@ for (const lang of ["en", "zh"] as const) {
     assert.ok(generated.startsWith(join(root, labels.inbox)));
     const generatedCard = readFileSync(generated, "utf8");
     assert.ok(generatedCard.includes("# " + labels.overview));
-    assert.ok(generatedCard.includes("> [!ad-status] " + labels.statusLabels.running));
+    assert.ok(!generatedCard.includes("<!-- ad:status -->"));
+    assert.ok(!generatedCard.includes("<!-- ad:retained -->"));
+    assert.match(generatedCard, /^status: "?in_progress"?$/m);
     assert.ok(generatedCard.includes("> [!ad-next] " + labels.next));
     assert.equal(scanWorkbenchCards(root).length, 3);
     refreshWorkbench(root, root);
@@ -143,5 +145,7 @@ test("the dashboard watcher picks up a second card layout created after startup"
   const inbox = join(root, deckLabels.zh.inbox);
   await afterRefresh(() => mkdirSync(inbox));
   await afterRefresh(() => writeFileSync(join(inbox, "sample.md"), "---\ntask_id: mixed\nstatus: running\n---\n"));
-  assert.match(readFileSync(dashboard, "utf8"), /<b>Active<\/b> 1/);
+  // The refreshed stats block exists, but running/in_progress alone is not execution evidence.
+  assert.match(readFileSync(dashboard, "utf8"), /<b>Active<\/b> 0/);
+  assert.match(readFileSync(dashboard, "utf8"), /ad-top-strip/);
 });

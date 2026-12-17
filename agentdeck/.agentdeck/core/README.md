@@ -9,7 +9,7 @@ npm install -g agentdeck
 
 Deck Core is a local, open-source hub that lets coding-agent CLIs share one project memory and hand work to each other. Claude Code, Codex and Antigravity CLI (`agy`) all connect to it over MCP. From whichever agent you are chatting with, you can delegate a task to another one. It runs in the background on its own Git branch, inside the folders you allowed, and if that agent runs out of allowance another one picks up where it stopped. Everything uses your own subscription logins. There are no API keys and no cloud service.
 
-> **Status:** early (v0.1). Install with `npm install -g agentdeck`; see [Quick start](#quick-start).
+> For the full AgentDeck vault, see [Quick start](#quick-start).
 
 ## Why
 
@@ -54,129 +54,7 @@ Each agent starts its own copy of the Deck Core MCP server. The copies share one
 
 ## Quick start
 
-### Requirements
-
-- Node.js 24 or newer
-- Git
-- At least one of these, installed and logged in with your subscription: [Claude Code](https://code.claude.com/), [Codex CLI](https://github.com/openai/codex), Antigravity CLI (`agy`)
-
-### 1. Install
-
-Install Deck Core once per computer:
-
-```sh
-npm install -g agentdeck
-agentdeck --help
-```
-
-A global install gives Codex, whose Deck Core entry is shared by all your projects, one stable path to start it from.
-
-**Teams:** if teammates will use the same repo, also add Deck Core to the project with `npm install --save-dev agentdeck`. The generated agent configs then point into the project's `node_modules`, so they work on every clone. Run commands with `npx agentdeck …` in that case.
-
-### 2. Set up your project
-
-Go to your project folder (not your home folder or `C:\Windows`). It must be a Git repository with at least one commit, because delegated workers branch from it:
-
-```sh
-cd path/to/your/project
-git status                       # "not a git repository"? run the next three lines
-git init
-git add -A
-git commit -m "initial commit"
-
-agentdeck init
-```
-
-`init` looks for Claude Code, Codex and Antigravity and connects each one it finds. It checks what is already set up first, so re-running it only fills in what is missing:
-
-- **Claude Code:** writes the project `.mcp.json`, the edit-guard hook and a usage status line (which keeps showing your own status line), and approves the project's Deck Core server for you in `.claude/settings.local.json`, so Claude doesn't ask. **Commit `.mcp.json`**: delegated Claude workers read it from their task branch.
-- **Codex:** keeps its MCP servers in your global config (`~/.codex/config.toml`), so `init` registers Deck Core there (once per computer) and lets headless Codex workers call Deck Core's tools without a prompt (`default_tools_approval_mode = "approve"`).
-- **Antigravity:** writes `.agents/mcp_config.json` and its hook. Its permission rules are global only, so `init` adds the allow rule `mcp(agentdeck/*)` to `~/.gemini/antigravity-cli/settings.json`.
-
-To keep `init` from touching your global agent settings, run `agentdeck init --no-global`; it prints those steps for you to do instead. If the folder isn't a Git repository or has no commits yet, `init` says so.
-
-It also creates `.agentdeck/state/` with a starter context map and `.agentdeck/state/checks.json` (see [Configuration](#configuration)), adds Deck Core's instructions to `AGENTS.md` and `CLAUDE.md`, and adds its runtime files to `.gitignore`.
-
-At the end, `init` lists what it did, anything still to do, and what to commit when you share the repo. **Restart** any agent already open in the project so it loads Deck Core.
-
-**First run:** `init` leaves a one-time playbook, `.agentdeck/state/ONBOARDING.md`, and tells every agent to follow it if it exists. The first agent you open in the project (Claude, Codex or Antigravity) then reads the project, writes the shared context chunks with the files each one covers, proposes test and lint commands for `.agentdeck/state/checks.json` (asking you before adding any), and deletes the playbook. It stays out of Git, and a claim makes sure only one agent does it. If some starter chunks are still unwritten, running `init` again brings the playbook back.
-
-### 3. Delegate your first task
-
-Open the agent you normally use and ask in plain words. For example, in Claude Code:
-
-> Use Deck Core to delegate to Codex: "add a dark-mode toggle to the settings page". Scope it to `src/ui/**` and give it a budget of 200k tokens.
-
-Claude calls Deck Core's `delegate` tool and gets a task ID back right away. You can keep chatting. Ask "what's the status of that task?" or "wait for it", or send a follow-up with "reply to the task: also add a test". The same works from Codex or Antigravity: any of them can delegate to any other.
-
-To check that an agent is set up, you can also run it once from the terminal. This runs it directly in the current folder and waits for its answer; it is not a delegated task (no task branch, claims or handoff):
-
-```sh
-agentdeck run codex "say hello and list the Deck Core tools you can see"
-```
-
-### 4. Watch it
-
-```sh
-agentdeck dashboard --open
-```
-
-This opens `http://localhost:4317/`: the office view, where each running agent is an employee you can click to read its conversation, check its output, pause, stop or reply. A details view shows claims, allowance meters, tokens per agent, and which context chunks are stale.
-
-### 5. Review the result
-
-When the task finishes, its work is on a branch such as `agentdeck/task-1a2b…`. Review and merge it like any other branch:
-
-```sh
-git log --oneline main..agentdeck/state/task-1a2b...
-git diff main...agentdeck/state/task-1a2b...
-git merge agentdeck/task-1a2b...   # only if you're happy with it
-```
-
-### More projects
-
-Run `agentdeck init` once in each project. Each project gets its own `.agentdeck/state/` folder, so context, tasks, claims and branches never mix between projects. What is shared across projects is the agent CLIs, your logins and subscription allowance, Codex's global Deck Core entry and Antigravity's allow rule.
-
-Start your agents from the project folder: Deck Core finds the project from the folder each agent runs in. To watch two projects at once, give the second dashboard another port: `agentdeck dashboard --port 4318 --open`.
-
-### Updating
-
-```sh
-npm install -g agentdeck@latest
-agentdeck --version
-```
-
-Every project uses the global install, so one update covers them all. If a release changes setup, run `agentdeck init` again in each project; it is safe to re-run and keeps your context and settings.
-
-### Resetting or removing Deck Core from a project
-
-Close any agents running in the project first.
-
-**Start fresh** (forget tasks, conversations, claims and notes, keep the written context):
-
-```powershell
-# PowerShell
-Remove-Item -Recurse -Force .agentdeck/state\agentdeck.db*, .agentdeck/state\runs, .agentdeck/state\tasks, .agentdeck/state\journal, .agentdeck/state\notes.txt -ErrorAction SilentlyContinue
-agentdeck init
-```
-
-```sh
-# macOS / Linux
-rm -rf .agentdeck/state/agentdeck.db* .agentdeck/state/runs .agentdeck/state/tasks .agentdeck/state/journal .agentdeck/state/notes.txt
-agentdeck init
-```
-
-To reset the context too, delete the whole `.agentdeck/state/` folder before running `init`.
-
-**Remove it completely:**
-
-```sh
-agentdeck uninstall
-```
-
-This removes everything `init` added to the project and keeps your own settings: the `agentdeck` entries in `.mcp.json`, `.claude/settings.json`, `.claude/settings.local.json` and `.agents/`, Deck Core's hook scripts, its block in `AGENTS.md` and `CLAUDE.md`, its `.gitignore` lines, and the `.agentdeck/state/` folder. It refuses while delegated tasks are still running. Task branches (`agentdeck/task-…`) are kept because they may hold work you haven't merged; merge what you want, then delete the rest with `git branch -D <name>`.
-
-The Codex and Antigravity settings are shared by every project, so `uninstall` keeps them. To remove Deck Core from your computer entirely, run `agentdeck uninstall --global` in your last project, then `npm uninstall -g agentdeck`.
+Use the [vault installation guide](../../README.md) and [maintenance guide](../../docs/en/03-advanced.md). The full checkout includes the Python card writer, shared status contract, plugin and CLI. Run commands from the vault root. Bare init keeps client settings untouched. Review explicit permission options before connecting any agent.
 
 ### Continue later (when your limit runs out)
 
@@ -202,7 +80,7 @@ agentdeck later cancel <id>
 - **PowerShell says "running scripts is disabled" for `npm`, `npx`, `codex` or `agentdeck`:** run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once, or call the `.cmd` versions (`npm.cmd`, `agentdeck.cmd`).
 - **`npm warn allow-scripts … esbuild`:** harmless. esbuild's platform binary is installed anyway; to silence the warning, run `npm config set allow-scripts=esbuild --location=user`.
 - **`agentdeck` is not recognized:** the global install is missing or npm's global folder is not on `PATH`. Run `npm install -g agentdeck`, then open a new terminal.
-- **An agent doesn't see Deck Core's tools:** restart it from the project folder. For Codex, re-run `agentdeck init` there.
+- **An agent doesn't see Deck Core's tools:** restart it from the project folder. For Codex, check the registered launcher and run `agentdeck doctor` there.
 
 ## How it works
 
@@ -265,7 +143,7 @@ Other tools run agents in parallel (claude-squad, Conductor, Vibe Kanban), let a
 Issues and pull requests are welcome. Before a large change, open an issue to discuss it. The design is in [docs/DESIGN.md](docs/DESIGN.md) and the reasons behind decisions are in [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ```sh
-git clone https://github.com/wenzizhuo/obsidian-agentdeck.git agentdeck
+git clone https://github.com/obsidian-agentdeck/obsidian-agentdeck.git agentdeck
 cd agentdeck/.agentdeck/core
 npm install
 npm test

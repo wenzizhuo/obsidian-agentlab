@@ -57,6 +57,7 @@ test("passes the complete Codex MCP override as a single argument", () => {
     assert.deepEqual(args.slice(3, 5), ["-c", 'service_tier="default"']);
     assert.deepEqual(args.slice(args.indexOf(override) - 1, args.indexOf(override) + 1), ["-c", override]);
     assert.equal(args.at(-1), "$& {prompt}");
+    assert.equal(args.filter(x => x === "--skip-git-repo-check").length, 1);
     if (session) assert(!args.slice(args.indexOf("resume") + 1).some((arg) => arg === "-s" || arg === "--sandbox"));
   }
   const legacy = buildAgentCommand("codex", "hello", undefined, registry).args;
@@ -192,4 +193,19 @@ test("agent registry selects local, project, example, and explicit files in orde
     assert.equal(loadAgentRegistry(undefined, root).agents.sample?.command, command);
   }
   assert.equal(loadAgentRegistry(join(state, names[0]!), root).agents.sample?.command, "fixture-0");
+});
+
+test("a braced UUID in a Windows path is literal while invalid adapter slots still fail", async t => {
+  const root = await mkdtemp(join(tmpdir(), "deck-path-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "agents.yaml");
+  const registry = loadAgentRegistry(fileURLToPath(new URL("../fixtures/agents.yaml", import.meta.url)));
+  const path = "C:\\sandbox.{12345678-1234-1234-1234-123456789abc}\\cli.js";
+  const args = registry.agents.claude!.run.args;
+  args.unshift(path);
+  await writeFile(config, stringify(registry));
+  assert.equal(loadAgentRegistry(config).agents.claude!.run.args[0], path);
+  args.push("{typo}");
+  await writeFile(config, stringify(registry));
+  assert.throws(() => loadAgentRegistry(config), /unknown placeholder/);
 });

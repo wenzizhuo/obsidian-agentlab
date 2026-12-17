@@ -223,6 +223,10 @@ test("claim tools work through MCP and pending notices ride on the next reply", 
     `---\ncode: "ad-mc01"\nstatus: "in_progress"\ntitle: "MCP测试"\n---\n`,
     "utf8",
   );
+  const compact = await client.callTool({name:"status",arguments:{taskId:"ad-mc01",view:"resume"}});
+  assert.match(firstText(compact), /"code":"ad-mc01"/);
+  const history = await client.callTool({name:"status",arguments:{taskId:"ad-mc01",view:"history",search:"MCP测试"}});
+  assert.match(firstText(history), /MCP测试/);
   const claimed = await client.callTool({
     name: "claim",
     arguments: { taskRef: "ad-mc01", paths: ["src/mcp/server.ts"], intent: "exercise claims" },

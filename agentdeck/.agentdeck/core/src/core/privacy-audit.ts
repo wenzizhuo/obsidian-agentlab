@@ -53,7 +53,7 @@ const DEMO_WORKSPACE_PATTERN = /^docs\/demo-vault\/(?:en|zh)\/\.obsidian\/worksp
 
 const TRACKED_FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   LOCAL_FILE_PATTERN,
-  /^docs\/demo-vault\/(?:en|zh)\/(?:\.agentdeck\/|\.obsidian\/plugins\/)/i,
+  /^docs\/\.?demo-vault\/(?:en|zh)\/(?:\.agentdeck\/|\.obsidian\/plugins\/)/i,
   /(?:^|\/)\.obsidian\/plugins\/[^/]+\/data\.json$/i,
   /(?:^|\/)\.agenthub\/eval\//i,
   /\.(?:db|db-wal|db-shm|sqlite|sqlite3)$/i,
@@ -61,6 +61,7 @@ const TRACKED_FORBIDDEN_PATH_PATTERNS: RegExp[] = [
   /(?:^|\/)remote-heartbeat\.json$/i,
   /(?:^|\/)remote-mcp\.(?:pid|log(?:\.\d+)?)$/i,
   /(?:^|\/)\.env(?:\.(?!example$)[^/]+)?$/i,
+  /^\.agentdeck\/(?:raw\/(?!\.gitkeep$)|state\/(?:ad-[^/]+\/|runs\/|tasks\/|journal\/|later\/|locks\/))/i,
   /^(?:项目|其他任务|Other Tasks|Projects|Inbox)\//i,
 ];
 
@@ -215,6 +216,17 @@ function collectReleaseFiles(root: string, counts: { skipped: number; unreadable
       ".agentdeck/agent_dispatch.py",
       ".agentdeck/test_agent_dispatch.py",
       ".agentdeck/test_office_reader.cjs",
+      ".agentdeck/test_graph_layout.cjs",
+      ".agentdeck/test_graph_startree.cjs",
+      ".agentdeck/test_card_actions.cjs",
+      ".agentdeck/test_workbench_reader.cjs",
+      ".agentdeck/test_reliability.py",
+      ".agentdeck/test_round2.py",
+      ".agentdeck/status-contract.json",
+      ".agentdeck/lifecycle.cjs",
+      ".agentdeck/telemetry-shared.cjs",
+      ".agentdeck/core/package-lock.json",
+      "CONTRIBUTING.md",
       ".agentdeck/AGENTDECK-WORKFLOW.md",
       ".agentdeck/SUBAGENT-DISPATCH.md",
       ".agentdeck/SKILL.md",
@@ -267,6 +279,20 @@ function collectGitFiles(root: string): string[] {
     .sort();
 }
 
+function isInsideGitWorkTree(root: string): boolean {
+  if (existsSync(join(root, ".git"))) return true;
+  try {
+    const out = execFileSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], {
+      windowsHide: true,
+      encoding: "buffer",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return out.toString("utf8").trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 function hasInlineAllow(line: string, rule: PrivacyRuleId): boolean {
   const match = /agentdeck-privacy:\s*allow\s+([a-z0-9_-]+)/i.exec(line);
   return Boolean(match && match[1]?.toLowerCase() === rule);
@@ -288,7 +314,7 @@ export function runPrivacyAudit(options: {
 } = {}): PrivacyAuditResult {
   const root = resolve(options.root ?? process.cwd());
   const requestedScope = options.scope ?? "auto";
-  const hasGit = existsSync(join(root, ".git"));
+  const hasGit = isInsideGitWorkTree(root);
   const mode: "git" | "release" = requestedScope === "auto" ? (hasGit ? "git" : "release") : requestedScope;
 
   if (mode === "git" && !hasGit) {

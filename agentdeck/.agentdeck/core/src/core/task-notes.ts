@@ -1,6 +1,9 @@
+import { findVaultCard, listVaultCards } from "./card-policy.js";
+import { canonicalCardStatus, isCoordinatorCardKind, lifecycle } from "./status-contract.js";
 import { cardCodePattern, codeFromCardPath, loadCardPolicy } from "./card-policy.js";
 import { cardFolders, deckLabels, resolveDeckLang, resolveInboxFolder, type DeckLabels } from "./i18n.js";
-import { randomUUID } from "node:crypto";
+import { archiveEntry, expandArchive, paginateArchive } from "./history.js";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -81,6 +84,8 @@ interface TaskNoteRow {
   model_override: string | null;
   observed_model: string | null;
   effort?: string | null;
+  created_by?: string | null;
+  updated_by?: string | null;
   source_root: string | null;
   worktree_path: string | null;
   session_id: string | null;
@@ -108,7 +113,7 @@ function taskTitle(task: TaskNoteRow): string {
   return task.title?.trim() || task.prompt.split(/\r?\n/).find((line) => line.trim())?.trim() || "任务";
 }
 
-type NoteMetadata = Partial<Record<string, string | number | string[]>> & { reviewer_agent?: string };
+type NoteMetadata = Partial<Record<string, string | number | boolean | string[]>> & { reviewer_agent?: string };
 
 function tableCell(value: string | undefined): string {
   return value?.replaceAll("\\", "\\\\").replaceAll("|", "\\|").replace(/\r?\n/g, " ") ?? "";
@@ -189,6 +194,7 @@ export function callout(kind: string, title: string, body: string, collapsed = f
 }
 
 /** Format a custom-titled collapsible `[!ad-attachment]-` archive block verbatim without list-prefix corruption. */
+/** Format a custom-titled collapsible `[!ad-attachment]-` archive block; omit fencing for markdown. */
 export function formatAttachmentCallout(title: string | undefined, body: string, lang?: string, labels = deckLabels[resolveDeckLang()]): string {
   const cleanTitle = (title ?? "").replace(/[\r\n]+/g, " ").trim() || labels.callouts.attachment;
   const normalizedBody = body.replaceAll("\r\n", "\n").replace(/^\n+|\n+$/g, "");
@@ -200,7 +206,7 @@ export function formatAttachmentCallout(title: string | undefined, body: string,
     throw new Error("attachment_lang must not contain whitespace or backticks.");
   }
   let inner = normalizedBody;
-  if (cleanLang) {
+  if (cleanLang && !/^(?:md|markdown)$/i.test(cleanLang)) {
     let maxRun = 0;
     for (const match of normalizedBody.matchAll(/`+/g)) {
       if (match[0].length > maxRun) maxRun = match[0].length;
@@ -209,6 +215,16 @@ export function formatAttachmentCallout(title: string | undefined, body: string,
     inner = `${fence}${cleanLang}\n${normalizedBody}\n${fence}`;
   }
   return callout("attachment", cleanTitle, inner, true);
+}
+
+/** Format a collapsible `[!ad-handoff]-` key handoff appendix in normal Markdown. */
+export function formatHandoffAppendixCallout(title: string | undefined, body: string, labels = deckLabels[resolveDeckLang()]): string {
+  const cleanTitle = (title ?? "").replace(/[\r\n]+/g, " ").trim() || labels.callouts.handoffAppendix;
+  const normalizedBody = body.replaceAll("\r\n", "\n").replace(/^\n+|\n+$/g, "");
+  if (!normalizedBody.trim()) {
+    throw new Error("handoff_body must not be blank.");
+  }
+  return callout("handoff", cleanTitle, demoteHeadings(normalizedBody, 4), true);
 }
 
 const PROTECTED_INLINE_PATTERN =
@@ -478,13 +494,23 @@ export function formatGoalCallout(rawGoal: string, title = deckLabels[resolveDec
 }
 
 export interface StructuredSubAgentPayload {
+  id?: string;
+  time?: string;
   agent: string;
   model?: string;
   effort?: string;
   statusSuffix?: string;
+  outcome?: string;
   summary?: string;
   prompt?: string;
   reply?: string;
+  turns?: Array<{
+    time?: string;
+    instructionKind?: "original" | "followup";
+    prompt?: string;
+    reply?: string;
+    error?: string;
+  }>;
   trace?: {
     usage?: string;
     changes?: string;
@@ -511,12 +537,103 @@ export interface StructuredProgressPayload {
     body: string;
     lang?: string;
   };
+  handoff?: {
+    title?: string;
+    body: string;
+  };
   trace?: StructuredSubAgentPayload["trace"];
   subAgents?: StructuredSubAgentPayload[];
 }
 
+export interface CollabActionEntry {
+  id?: string;
+  time?: string;
+  agent: string;
+  model?: string;
+  effort?: string;
+  outcome: string;
+  summary: string;
+  callouts: string[];
+}
+
+function formatClockStamp(value?: string | Date | null): string {
+  const ts = formatLocalTimestamp(value || "");
+  if (!ts) return "";
+  const m = /\b(\d{2}:\d{2}:\d{2})$/.exec(ts);
+  return m ? m[1]! : ts;
+}
+
+function formatCollabOutcome(status: string | undefined, reply: string | undefined, labels: DeckLabels): string {
+  const receipt = parseReceiptHeader(reply);
+  const zh = labels === deckLabels.zh;
+  if (receipt) {
+    const map: Record<ReceiptHeader["status"], string> = zh
+      ? { DONE: "已完成", DONE_WITH_FOLLOWUPS: "完成待续", PARTIAL: "部分完成", BLOCKED: "阻塞" }
+      : { DONE: "Done", DONE_WITH_FOLLOWUPS: "Done (follow-ups)", PARTIAL: "Partial", BLOCKED: "Blocked" };
+    return map[receipt.status];
+  }
+  const key = (status ?? "").trim().toLowerCase();
+  const map: Record<string, string> = zh
+    ? {
+        completed: "已完成", failed: "失败", blocked: "阻塞", cancelled: "已取消",
+        orphaned: "进程失联", running: "执行中", queued: "排队中", paused: "已暂停",
+      }
+    : {
+        completed: "Done", failed: "Failed", blocked: "Blocked", cancelled: "Cancelled",
+        orphaned: "Orphaned", running: "Running", queued: "Queued", paused: "Paused",
+      };
+  return map[key] || (zh ? "已记录" : "Recorded");
+}
+
+function cleanCollabSummaryLine(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replaceAll("\r\n", "\n")
+    .replace(/^<div class="ad-receipt"[^>]*>[\s\S]*?<\/div>\s*/i, "")
+    .trim();
+  const line = roundSummary(cleaned) || cleaned.split(/\n/).map((l) => l.trim()).find(Boolean) || fallback;
+  const compact = line.replace(/^[-*]\s+/, "").replace(/\s+/g, " ").trim();
+  return compact.length > 140 ? `${compact.slice(0, 139).trimEnd()}…` : compact;
+}
+
+export function formatCollaborationCallout(
+  entries: CollabActionEntry[],
+  labels = deckLabels[resolveDeckLang()],
+): string {
+  const chunks: string[] = [];
+  entries.forEach((entry, index) => {
+    const metaTokens = [cleanProgressToken(entry.model), cleanProgressToken(entry.effort)]
+      .filter((part): part is string => Boolean(part))
+      .map((part) => `\`${part}\``)
+      .join(" · ");
+    const timePart = entry.time ? `\`${entry.time}\` · ` : "";
+    const modelPart = metaTokens ? ` (${metaTokens})` : "";
+    const summaryPart = entry.summary ? ` — ${entry.summary}` : "";
+    const actionLine = `**${index + 1}.** ${timePart}**${entry.agent}**${modelPart} · ${entry.outcome}${summaryPart}`;
+    const bodyParts = [actionLine, ...entry.callouts.filter((item) => item.trim())];
+    const joined = bodyParts.join("\n\n");
+    chunks.push(entry.id ? `<!-- ad:sub:${entry.id} -->\n${joined}\n<!-- /ad:sub:${entry.id} -->` : joined);
+  });
+  return callout("collab", labels.callouts.collab, chunks.join("\n\n"), true);
+}
+
+/** Filter only generated overview echoes. Keep literal and structured Markdown intact. */
+export function progressDelta(body: string, summary: string, next = ""): string {
+  const key = (s: string) => s.trim().replace(/^-\s+/, "").replace(/。$/, "");
+  const known = new Set([summary, ...next.split(/\r?\n/)].map(key));
+  if (known.has(key(body))) return "";
+  const lines = body.split(/\r?\n/);
+  if (lines.some(row => /^(?:\s+|[>#|]|[-*] (?:~~~|```)|~~~|```)/.test(row))) return body;
+  return lines.filter(row => {
+    const value = key(row);
+    if (!value || known.has(value)) return false;
+    known.add(value);
+    return true;
+  }).join("\n");
+}
+
 function renderStructuredTrace(trace: NonNullable<StructuredSubAgentPayload["trace"]>, labels: DeckLabels): string {
   const callouts = labels.callouts;
+  if (!Object.values(trace).some(value => value?.trim())) return "";
   const sep = labels === deckLabels.en ? ": " : "：";
   const lines = [
     `- **${callouts.usage}**${sep}${trace.usage || callouts.noUsage}`,
@@ -531,24 +648,26 @@ function renderStructuredTrace(trace: NonNullable<StructuredSubAgentPayload["tra
 export function renderStructuredProgressEntry(payload: StructuredProgressPayload, labels = deckLabels[resolveDeckLang()]): string {
   const timestamp = formatLocalTimestamp(payload.timestamp || new Date());
   const heading = formatProgressHeading({ controller: payload.controller, timestamp });
-  const subAgents = (payload.subAgents ?? []).map((s) => ({
-    agent: s.agent,
-    model: s.model,
-    effort: s.effort,
-    statusSuffix: s.statusSuffix,
-  }));
+  const subs = payload.subAgents ?? [];
   const modelBlock = formatModelCallout({
     controller: payload.controller,
     controllerModel: payload.controllerModel,
     controllerEffort: payload.controllerEffort,
-    subAgents,
   }, labels);
-  const roundReceipt = (!subAgents.length && parseReceiptHeader(payload.reply))
+  const roundReceipt = (!subs.length && parseReceiptHeader(payload.reply))
     || (typeof payload.summary === "string" && parseReceiptHeader(payload.summary));
   const summaryBlock = roundReceipt
     ? formatReceiptSummary(roundReceipt, labels)
     : formatBulletedSummary(payload.summary);
-  const parts: string[] = [heading, modelBlock, summaryBlock];
+  const fallback = labels === deckLabels.zh
+    ? (payload.reply ? "执行回执 · " : "派单说明 · ") + payload.controller : "Round updated.";
+  const line = compactProgress(summaryBlock, compactProgress(payload.reply || "", fallback, labels), labels);
+  const parts: string[] = [heading, "- " + line, modelBlock];
+  if (roundReceipt) parts.push(summaryBlock);
+  else {
+    const delta = progressDelta(summaryBlock, line);
+    if (delta) parts.push(callout("trace", labels.callouts.trace, delta, true));
+  }
 
   if (payload.dispatch) {
     const dispatchBody = formatHandoffNextBlock({
@@ -560,22 +679,51 @@ export function renderStructuredProgressEntry(payload: StructuredProgressPayload
     if (dispatchBody) parts.push(callout("dispatch", labels.callouts.dispatch, dispatchBody, true));
   }
 
-  const subs = payload.subAgents ?? [];
-  const isolateSubs = subs.length >= 2 || (subs.length === 1 && isWebAgentName(payload.controller));
   if (subs.length) {
-    subs.forEach((sub, idx) => {
-      if (isolateSubs) parts.push(`### Subagent ${idx + 1}`);
-      const receipt = parseReceiptHeader(sub.reply) ?? parseReceiptHeader(sub.summary);
-      if (receipt) parts.push(formatReceiptSummary(receipt, labels));
-      else if (isolateSubs && sub.summary?.trim()) parts.push(sub.summary.trim());
-      if (sub.prompt?.trim()) parts.push(callout("dispatch", "Prompt", demoteHeadings(sub.prompt.trim(), 6), true));
-      if (sub.reply?.trim()) parts.push(formatReplyCallout(sub.reply));
-      if (sub.trace) parts.push(renderStructuredTrace(sub.trace, labels));
+    const collabEntries: CollabActionEntry[] = subs.map((sub) => {
+      const callouts: string[] = [];
+      if (sub.turns?.length) {
+        sub.turns.forEach((turn, turnIdx) => {
+          if (turn.prompt?.trim()) {
+            const title = turn.instructionKind === "followup" || turnIdx > 0
+              ? labels.callouts.followupDispatch
+              : labels.callouts.originalDispatch;
+            callouts.push(callout("dispatch", title, demoteHeadings(turn.prompt.trim(), 6), true));
+          }
+          if (turn.reply?.trim()) callouts.push(formatReplyCallout(turn.reply, undefined, false, labels.callouts.realReply));
+          if (turn.error?.trim()) callouts.push(callout("trace", "Error", turn.error.trim(), true));
+        });
+      } else {
+        if (sub.prompt?.trim()) callouts.push(callout("dispatch", labels.callouts.originalDispatch, demoteHeadings(sub.prompt.trim(), 6), true));
+        if (sub.reply?.trim()) callouts.push(formatReplyCallout(sub.reply, undefined, false, labels.callouts.realReply));
+      }
+      const detail = sub.trace && renderStructuredTrace(sub.trace, labels);
+      if (detail) callouts.push(detail);
+      const outcome = sub.outcome?.trim() || formatCollabOutcome(undefined, sub.reply, labels);
+      const summary = cleanCollabSummaryLine(
+        sub.summary?.trim() || sub.reply?.trim() || sub.prompt?.trim() || "",
+        outcome,
+      );
+      return {
+        ...(sub.id ? { id: sub.id } : {}),
+        ...(sub.time ? { time: formatClockStamp(sub.time) || sub.time } : {}),
+        agent: sub.agent,
+        model: sub.model,
+        effort: sub.effort,
+        outcome,
+        summary,
+        callouts,
+      };
     });
+    parts.push(formatCollaborationCallout(collabEntries, labels));
   } else {
     if (payload.prompt?.trim()) parts.push(callout("dispatch", "Prompt", demoteHeadings(payload.prompt.trim(), 6), true));
     if (payload.reply?.trim()) parts.push(formatReplyCallout(payload.reply));
-    if (payload.trace) parts.push(renderStructuredTrace(payload.trace, labels));
+    const detail = payload.trace && renderStructuredTrace(payload.trace, labels);
+    if (detail) parts.push(detail);
+  }
+  if (payload.handoff?.body?.trim()) {
+    parts.push(formatHandoffAppendixCallout(payload.handoff.title, payload.handoff.body, labels));
   }
   if (payload.attachment?.body?.trim()) {
     parts.push(formatAttachmentCallout(payload.attachment.title, payload.attachment.body, payload.attachment.lang, labels));
@@ -812,14 +960,14 @@ function formatChildStatusSummary(child: NoCardChild, reply: string, labels: Dec
   return capsule + "\n\n" + sanitizeFileLinks(summary, workspace);
 }
 
-function formatReplyCallout(rawReply: string, workspace?: string, legacyDispatch = false): string {
+function formatReplyCallout(rawReply: string, workspace?: string, legacyDispatch = false, title = "Reply"): string {
   const receipt = parseReceiptHeader(rawReply);
   if (!receipt) {
     const reply = rawReply.trim();
     const body = legacyDispatch && workspace
       ? formatDispatchPrompt(rawReply, workspace)
       : demoteHeadings(workspace ? sanitizeFileLinks(reply, workspace) : reply, 6);
-    return callout("reply", "Reply", body, true);
+    return callout("reply", title, body, true);
   }
   const fields = [receipt.mode, ...receipt.metadata].map(field => {
     const delimiter = "`".repeat(Math.max(0, ...[...field.matchAll(/`+/g)].map(run => run[0].length)) + 1);
@@ -827,7 +975,7 @@ function formatReplyCallout(rawReply: string, workspace?: string, legacyDispatch
   });
   const header = [`**${receipt.status}**`, ...fields].join(" · ");
   const body = demoteHeadings(sanitizeFileLinks(receipt.body.trim(), workspace ?? process.cwd()), 6);
-  return callout("reply", "Reply", [header, body].filter(Boolean).join("\n\n"), true);
+  return callout("reply", title, [header, body].filter(Boolean).join("\n\n"), true);
 }
 
 const OUTCOME_LABEL_COLON = /^([^\[*`：:\n]{2,20})([：:])/;
@@ -884,6 +1032,71 @@ interface Message { role: string; content: string; created_at: string }
 interface DeliveryReview { delivery_round: number; status: string; reviewer: string | null }
 
 /** A `no_card` child delegation (sub-agent) hanging under a card, rendered inside the controller's round. */
+export function compactProgress(raw: string, fallback: string, labels: DeckLabels): string {
+  const lines = raw.split(/\r?\n/).map(line => line.replace(/^[-#>*\s]+/, "").trim());
+  const line = lines.find(value => value && !/^(?:<|\[!)/.test(value) &&
+    (labels !== deckLabels.zh || /\p{Script=Han}/u.test(value))) || fallback;
+  return line.length > 96 ? line.slice(0, 95) + "…" : line;
+}
+
+function exactMessage(kind: string, title: string, value: string): string {
+  const fence = "~".repeat(Math.max(2, ...(value.match(/~+/g) ?? []).map(item => item.length)) + 1);
+  return callout(kind, title, fence + "text\n" + value + "\n" + fence, true);
+}
+
+interface Exchange {
+  id: number;
+  effective_prompt: string | null;
+  agent_reply: string | null;
+  transfer_reason: string | null;
+}
+
+function runExchange(run: NoCardChild["runs"][number], labels = deckLabels[resolveDeckLang()], _workspace?: string, turnIndex = 0): string[] {
+  const identity = [run.id, formatLocalTimestamp(run.started_at) || run.started_at, run.agent, run.model, run.effort, run.status]
+    .map(value => value || "未捕获").join(" · ");
+  const dispatchLabel = turnIndex === 0 ? labels.callouts.originalDispatch : labels.callouts.followupDispatch;
+  return [
+    exactMessage("dispatch", `${dispatchLabel} · ${identity}`, run.effective_prompt || "实际 Prompt 未捕获"),
+    exactMessage("reply", `${labels.callouts.realReply} · ${run.id}`, run.agent_reply || (run.status === "running" ? "尚未返回" : "Reply 未捕获")),
+    ...(run.error ? [exactMessage("trace", "Error", run.error)] : []),
+    ...(run.transfer_reason ? [exactMessage("trace", "Transfer", run.transfer_reason)] : []),
+  ];
+}
+
+function childMessages(child: NoCardChild, labels = deckLabels[resolveDeckLang()], workspace?: string): string[] {
+  const blocks = child.runs.flatMap((run, idx) => runExchange(run, labels, workspace, idx));
+  const replies = child.runs.map(run => run.agent_reply);
+  const prompts = child.runs.map(run => run.effective_prompt);
+  const messages = child.messages.slice();
+  if (!messages.some(m => m.role === "user") && child.prompt && !child.runs.some(run => run.effective_prompt)) {
+    messages.unshift({ role: "user", content: child.prompt, created_at: child.created_at });
+  }
+  if (!child.runs.length) blocks.push(callout("dispatch", labels.callouts.originalDispatch, "实际 Prompt 未捕获", true));
+  let userTurnCount = child.runs.length;
+  for (const item of messages) {
+    const index = replies.indexOf(item.content);
+    if (item.role === "user") {
+      const prompt = prompts.indexOf(item.content);
+      if (prompt >= 0) prompts.splice(prompt, 1);
+      else {
+        const title = userTurnCount === 0 ? labels.callouts.originalDispatch : labels.callouts.followupDispatch;
+        userTurnCount += 1;
+        blocks.push(exactMessage("dispatch", title, item.content));
+      }
+    }
+    else if (index >= 0) replies.splice(index, 1);
+    else blocks.push(exactMessage("reply", labels.callouts.realReply, item.content));
+  }
+  if (child.result && !messages.some(m => m.role === "assistant" && m.content === child.result) &&
+      !child.runs.some(r => r.agent_reply === child.result)) {
+    blocks.push(exactMessage("reply", labels.callouts.realReply, child.result));
+  } else if (!child.runs.length && !child.result && !messages.some(m => m.role === "assistant")) {
+    blocks.push(callout("reply", labels.callouts.realReply, ["running", "queued"].includes(child.status) ? "尚未返回" : "Reply 未捕获", true));
+  }
+  if (child.error && !child.runs.some(r => r.error === child.error)) blocks.push(exactMessage("trace", "Error", child.error));
+  return blocks;
+}
+
 export interface NoCardChild {
   id: string;
   agent: string;
@@ -902,7 +1115,8 @@ export interface NoCardChild {
   rework_of: string | null;
   changed_files_json: string | null;
   created_at: string;
-  runs: Array<{
+  messages: Message[];
+  runs: Array<Exchange & {
     agent: string;
     model: string | null;
     effort: string | null;
@@ -916,7 +1130,7 @@ export interface NoCardChild {
 }
 const reviewLabels: Record<string, string> = { pending: "待复核", passed: "已通过", failed: "未通过" };
 const reviewSymbols: Record<string, string> = { pending: "◷ ", passed: "✓ ", failed: "× " };
-interface Run {
+interface Run extends Exchange {
   resumed: number;
   usage_json: string | null;
   agent: string;
@@ -950,6 +1164,8 @@ interface WebNotePayload {
   attachmentTitle?: string;
   attachmentBody?: string;
   attachmentLang?: string;
+  handoffTitle?: string;
+  handoffBody?: string;
   delegation?: boolean;
 }
 function parseWebNotePayload(raw: string): WebNotePayload {
@@ -1057,7 +1273,7 @@ function roundSummary(reply: string | ReceiptHeader): string {
 }
 
 
-function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectRoot: string, messages: Message[], runs: Run[], manual: string, extra: NoteMetadata, reviews: DeliveryReview[], relations: string, previous = "", webNotes: WebNoteRow[] = [], children: NoCardChild[] = [], labels: DeckLabels = deckLabels.zh, inbox = labels.inbox): string {
+function renderNote(vault: string, task: TaskNoteRow, commands: StagedCommandRecord[], projectRoot: string, messages: Message[], runs: Run[], manual: string, extra: NoteMetadata, reviews: DeliveryReview[], relations: string, previous = "", webNotes: WebNoteRow[] = [], children: NoCardChild[] = [], labels: DeckLabels = deckLabels.zh, inbox = labels.inbox): string {
   const title = taskTitle(task).replace(/\s+/g, " ");
   const parsedWebNotes = webNotes.map((row) => ({ row, payload: parseWebNotePayload(row.content) }));
   // delegate_task writes one plan note carrying the caller model/effort and a
@@ -1086,16 +1302,39 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
   ]));
   const stagedCommandsCount = commands.filter((cmd) => cmd.status === "staged").length;
   const handoffPending = Boolean(extra.handoff_pending) && task.status !== "closed" && task.status !== "cancelled";
+  const reviewStatusValue = typeof extra.review_status === "string" ? extra.review_status.trim() : "";
+  const state = lifecycle({
+    status: task.status,
+    reviewStatus: reviewStatusValue,
+    blocked: extra.blocked === true,
+    async: extra.async === true,
+    orphaned: extra.orphaned === true,
+    needsReassignment: extra.needs_reassignment === true,
+    needsDecision: extra.needs_decision === true,
+    handoffPending,
+  });
   const metadataExtra = { ...extra };
   delete metadataExtra.handoff_pending;
+  delete metadataExtra.blocked;
+  delete metadataExtra.async;
+  delete metadataExtra.orphaned;
+  delete metadataExtra.needs_reassignment;
+  delete metadataExtra.needs_decision;
   const metadata = stringify({
     cssclasses: ["ad-card"],
     source: "agentdeck",
     task_id: task.id,
     title,
     project: task.project_name,
-    status: task.status,
+    status: state.status,
+    ...(state.flags.blocked ? { blocked: true } : {}),
+    ...(state.flags.async ? { async: true } : {}),
+    ...(state.flags.orphaned ? { orphaned: true } : {}),
+    ...(state.flags.needs_reassignment ? { needs_reassignment: true } : {}),
+    ...(state.flags.needs_decision ? { needs_decision: true } : {}),
     agent: task.agent,
+    ...(task.created_by ? { created_by: task.created_by } : {}),
+    ...(task.updated_by ? { updated_by: task.updated_by } : {}),
     ...(participatedAgents.length > 1 ? { agents: participatedAgents } : {}),
     ...(modelInfo.model ? { model: modelInfo.model } : {}),
     ...(participatedModels.length > 1 ? { models: participatedModels } : {}),
@@ -1111,19 +1350,20 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     ...metadataExtra,
   }, { lineWidth: 0 }).trimEnd();
 
-  const status = (labels.statusLabels as Record<string, string>)[task.status] ?? task.status;
+  const status = state.delivered && state.status === "completed"
+    ? (labels === deckLabels.zh ? "✓ 已验收" : "✓ Accepted")
+    : (labels.statusLabels as Record<string, string>)[state.reason === "review_failed" ? "blocked" : state.status] ?? task.status;
   const agent = agentLabels[task.agent] ?? task.agent;
   const running = task.status === "queued" || task.status === "running";
   const updated = new Date(task.updated_at);
   // Same source and same local format as the frontmatter updated_at value.
   const displayTime = Number.isNaN(updated.getTime()) ? task.updated_at : formatLocalTimestamp(updated);
-  const reviewStatusValue = typeof extra.review_status === "string" ? extra.review_status.trim() : "";
   const deliveryRound = Number.isSafeInteger(Number(extra.delivery_round)) && Number(extra.delivery_round) > 0
     ? Number(extra.delivery_round)
     : Math.max(1, messages.filter((message) => message.role === "user").length);
   const workspace = notePath(task.source_root ?? projectRoot);
   const message = (text: string, depth = 3) => demoteHeadings(sanitizeFileLinks(text, workspace), depth);
-  const alert = Boolean(task.error?.trim()) || ["blocked", "failed", "needs_reassignment", "orphaned"].includes(task.status);
+  const alert = state.current && (Boolean(task.error?.trim()) || state.reason === "blocked" || state.reason === "review_failed");
   const result = task.result?.trim();
   const meta = [[labels.project, task.project_name || inbox], [labels.status, status.replace(/^[^\p{L}\d]+/u, "")],
     [labels.updated, displayTime], [labels.workspace, workspace.replace(/\/$/, "").split("/").at(-1) || workspace]];
@@ -1174,26 +1414,20 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
   const goal = checkpointBody(previous, "goal") || latestWebField("goal") || manualBlock(manual, ["任务目标与范围", "任务目标", "目标", "Goal"])
     || promptSummary(task.prompt);
   if (goal) sections.push(checkpoint("goal", formatGoalCallout(message(goal), labels.callouts.goal)));
-  const localizedReview = (labels.reviewLabels as Record<string, string>)[reviewStatusValue];
-  const statusDetails = [
-    (labels === deckLabels.zh ? "执行端" : "Agent") + " · " + agent,
-    modelInfo.model ? (labels === deckLabels.zh ? "模型" : "Model") + " · " + modelInfo.model : null,
-    modelInfo.effort ? (labels === deckLabels.zh ? "推理强度" : "Effort") + " · " + modelInfo.effort : null,
-    localizedReview ? (labels === deckLabels.zh ? "复核" : "Review") + " · " + (reviewSymbols[reviewStatusValue] ?? "") + localizedReview : null,
-  ].filter(Boolean).join("\n");
-  sections.push(checkpoint("status", callout("status", status, statusDetails)));
+  const zh = labels === deckLabels.zh;
+  const final = state.status === "completed" || state.status === "closed";
   const preservedNext = (handoffPending ? latestWebField("next") : "") || checkpointBody(previous, "next") || latestWebField("next");
-  const reviewNext = !running && reviewStatusValue === "passed"
+  const reviewNext = state.delivered && reviewStatusValue === "passed"
     ? (task.status === "closed"
         ? `- **已结案** · 第 ${deliveryRound} 轮复核已通过，任务已关闭。`
         : `- **结案** · 第 ${deliveryRound} 轮复核已通过，可关闭或归档。`)
-    : !running && reviewStatusValue === "failed"
+    : state.reason === "review_failed"
       ? `- **返工** · 第 ${deliveryRound} 轮复核未通过，请按评审意见修订后重新交付。`
       : "";
   const nextCheckpointIndex = sections.length;
   sections.push(""); // placeholder populated after timeline sort so ad:next can link to latest heading anchor
-  sections.push(checkpoint("done", result
-    ? callout("evidence", labels.done, outcomeItems(sanitizeFileLinks(result, workspace), labels)) : ""));
+  const doneIndex = sections.length;
+  sections.push("");
   sections.push("---", "# " + labels.progress + "\n<!-- ad:interactions -->\n\n<!-- ad:volume:1 -->");
   if (!messages.length) {
     messages = [{ role: "user", content: task.prompt, created_at: task.created_at }];
@@ -1255,7 +1489,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
       task.worktree_path ? "已启用 `worktree`" : "未启用 `worktree`",
       `\`${exitLabel}${dur ? ` · ${dur}` : ""}\``,
     ];
-    return callout("trace", "过程细节", [
+    return callout("trace", labels.callouts.trace, [
       formatUsageLine(run.usage_json),
       `- **变更与核验**：${changeDesc}；${verifyDesc}`,
       `- **执行边界**：${boundaryParts.join(" · ")}`,
@@ -1266,7 +1500,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     const receipt = parseReceiptHeader(text);
     if (receipt) return formatReceiptSummary(receipt, labels, workspace);
     const line = roundSummary(text);
-    return message(formatBulletedSummary(line || "本轮执行完成，细节见折叠回复与过程记录。"));
+    return message(formatBulletedSummary(line || (zh ? "执行回执 · " + title : "Receipt · " + title)));
   };
   interface RoundBlock {
     round: number;
@@ -1282,6 +1516,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     agent: string;
   }
   const rounds: RoundBlock[] = [];
+  const capturedReplies = runs.map(run => run.agent_reply);
   for (const item of messages) {
     if (item.role === "user" || !round) {
       while (round && runIndex < runs.length && Date.parse(runs[runIndex]!.started_at) < Date.parse(item.created_at)) {
@@ -1323,7 +1558,9 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     if (!entry) continue;
     entry.summary = summary(item.content);
     entry.hasReceipt = Boolean(parseReceiptHeader(item.content));
-    entry.replyCallout = formatReplyCallout(item.content, workspace, true);
+    const captured = capturedReplies.indexOf(item.content);
+    if (captured >= 0) capturedReplies.splice(captured, 1);
+    else entry.replyCallout = [entry.replyCallout, formatReplyCallout(item.content, workspace, true)].filter(Boolean).join("\n\n");
   }
   for (const run of runs.slice(runIndex)) {
     rounds.at(-1)?.runList.push(run);
@@ -1337,7 +1574,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     const roundEnd = rounds[idx + 1] ? Date.parse(rounds[idx + 1]!.createdAt) : Number.POSITIVE_INFINITY;
     const roundChildren = children.filter((child) => {
       const at = Date.parse(child.created_at);
-      return at >= roundStart && at < roundEnd;
+      return (idx === 0 || at >= roundStart) && at < roundEnd;
     });
     if (roundChildren.length >= 1) {
       const childViews = roundChildren.map((child) => {
@@ -1358,33 +1595,17 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
           .filter(Boolean).join(" ");
         return { child, lastRun, display, chain, transferred, statusSuffix };
       });
+      const roundController = (!caller || caller === "unknown") && !task.parent_id && task.agent && task.agent !== "unknown"
+        ? (agentLabels[task.agent] ?? task.agent)
+        : totalAgent;
       const modelCallout = formatModelCallout({
-        controller: totalAgent,
+        controller: roundController,
         controllerModel: callerIdentity.model,
         controllerEffort: callerIdentity.effort,
-        subAgents: childViews.map(({ child, lastRun, display, statusSuffix }) => ({
-          agent: agentLabels[lastRun?.agent ?? child.agent] ?? lastRun?.agent ?? child.agent,
-          model: display.model,
-          effort: display.effort,
-          statusSuffix,
-        })),
       }, labels);
-      const summaryLines = childViews.map(({ child, lastRun, display, transferred, chain }, i) => {
-        const who = agentLabels[lastRun?.agent ?? child.agent] ?? lastRun?.agent ?? child.agent;
-        const route = transferred ? `（转派链路 ${chain.map((a) => agentLabels[a] ?? a).join(" → ")}）` : "";
-        return `- Subagent ${i + 1}：\`${who}\`${display.model ? ` · \`${display.model}\`` : ""}，状态 \`${child.status}\`${route}`;
-      }).join("\n");
-      const parts = [entry.heading, modelCallout, ...(entry.planNote ? [entry.planNote] : []), summaryLines];
-      if (entry.summary && (entry.hasReceipt || entry.runList.length > 0)) {
-        parts.push(entry.summary);
-      }
-      childViews.forEach(({ child, lastRun, chain, transferred }, i) => {
+      const collabEntries: CollabActionEntry[] = childViews.map(({ child, lastRun, display, chain, transferred }) => {
         const replyText = child.result?.trim() || child.error?.trim() || "";
         const statusSummary = formatChildStatusSummary(child, replyText, labels, workspace);
-        parts.push(`### Subagent ${i + 1}`);
-        if (statusSummary) parts.push(statusSummary);
-        parts.push(callout("dispatch", "Prompt", formatDispatchPrompt(child.prompt, workspace), true));
-        parts.push(formatReplyCallout(replyText || "（子 Agent 尚未返回结果）", workspace));
         let childChanged: string[] = [];
         try {
           const parsed = child.changed_files_json ? JSON.parse(child.changed_files_json) as unknown : [];
@@ -1395,13 +1616,32 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
           transferred ? `转派链路 \`${chain.join(" → ")}\`${child.handoff_reason ? `（${child.handoff_reason}）` : ""}` : "",
           child.rework_of ? `返工自 \`${child.rework_of}\`` : "",
         ].filter(Boolean).join(" · ");
-        parts.push(callout("trace", "过程细节", [
+        const traceBlock = callout("trace", labels.callouts.trace, [
           formatUsageLine(lastRun?.usage_json ?? null),
           `- **变更与核验**：${childChanged.length ? childChanged.map((f) => `\`${f}\``).join("、") : "无文件写入"}；执行状态：${child.error ? `执行异常：${sanitizeFileLinks(child.error, workspace)}` : child.status}`,
           `- **执行边界**：权限 \`${child.permission || "read-only"}\``,
           `- **追溯句柄**：${handle}`,
-        ].join("\n"), true));
+        ].join("\n"), true);
+        const outcome = formatCollabOutcome(child.status, replyText, labels);
+        const summaryLine = cleanCollabSummaryLine(
+          statusSummary || replyText || child.prompt,
+          outcome,
+        );
+        const routeNote = transferred && chain.length ? `[${chain.map((a) => agentLabels[a] ?? a).join(" → ")}] ` : "";
+        return {
+          id: child.id,
+          time: formatClockStamp(lastRun?.started_at || child.created_at),
+          agent: agentLabels[lastRun?.agent ?? child.agent] ?? lastRun?.agent ?? child.agent,
+          model: display.model,
+          effort: display.effort,
+          outcome,
+          summary: `${routeNote}${summaryLine}`,
+          callouts: [...childMessages(child, labels, workspace), traceBlock],
+        };
       });
+      const collabBlock = formatCollaborationCallout(collabEntries, labels);
+      const parts = [entry.heading, modelCallout, ...(entry.planNote ? [entry.planNote] : []),
+        entry.summary, entry.promptCallout || "", entry.replyCallout, ...entry.traces, collabBlock].filter(Boolean);
       return { createdAt: entry.createdAt, order: idx, parts };
     }
     const subAgents = entry.runList.length
@@ -1421,29 +1661,61 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
           model: modelInfo.model,
           effort: modelInfo.effort,
         }];
-    const modelCallout = formatModelCallout({
-      controller: totalAgent,
-      controllerModel: callerIdentity.model,
-      controllerEffort: callerIdentity.effort,
-      subAgents,
-    }, labels);
+    const isMultiAgentRound = Boolean(caller && caller !== "unknown" && entry.runList.length > 0) && (
+      entry.runList.length >= 2 ||
+      isWebAgentName(caller ?? "") ||
+      entry.runList.some((run) => (agentLabels[run.agent] ?? run.agent) !== totalAgent)
+    );
+    const firstRun = entry.runList[0];
+    const soloDisplay = firstRun
+      ? resolveModelDisplay(firstRun.agent, firstRun.model, null, firstRun.model_tier, firstRun.effort)
+      : modelInfo;
+    const modelCallout = isMultiAgentRound
+      ? formatModelCallout({
+          controller: totalAgent,
+          controllerModel: callerIdentity.model,
+          controllerEffort: callerIdentity.effort,
+        }, labels)
+      : formatModelCallout({
+          controller: entry.runList.length ? (agentLabels[firstRun!.agent] ?? firstRun!.agent) : entry.agent,
+          controllerModel: soloDisplay.model,
+          controllerEffort: soloDisplay.effort,
+        }, labels);
     const summaryText = entry.summary || message("- 本轮尚无执行结果，详见下方过程记录。");
-    const replyBlock = entry.replyCallout || callout("reply", "Reply", "（本轮未解析到回复文本）", true);
+    const replyBlock = entry.replyCallout || (entry.runList.some(run => run.effective_prompt || run.agent_reply)
+      ? "" : callout("reply", "Reply", "（本轮未解析到回复文本）", true));
     const bodyParts: string[] = [];
-    const isolateSubs = subAgents.length >= 2 || (subAgents.length === 1 && isWebAgentName(caller ?? ""));
-    if (isolateSubs) {
-      subAgents.forEach((_, subIdx) => {
-        bodyParts.push(`### Subagent ${subIdx + 1}`);
-        if (subIdx === 0) {
-          if (entry.hasReceipt) bodyParts.push(summaryText);
-          if (entry.promptCallout) bodyParts.push(entry.promptCallout);
-          bodyParts.push(replyBlock);
+    if (isMultiAgentRound) {
+      const collabEntries: CollabActionEntry[] = entry.runList.map((run, subIdx) => {
+        const rm = resolveModelDisplay(run.agent, run.model, null, run.model_tier, run.effort);
+        const rawReply = run.agent_reply || (subIdx === 0 ? entry.replyCallout : "");
+        const outcome = formatCollabOutcome(run.status, rawReply, labels);
+        const callouts: string[] = [];
+        if (run.effective_prompt || run.agent_reply) {
+          callouts.push(...runExchange({ ...run, agent_reply: run.agent_reply }, labels, workspace, subIdx));
+        } else if (subIdx === 0) {
+          if (entry.promptCallout) callouts.push(entry.promptCallout);
+          if (replyBlock) callouts.push(replyBlock);
         }
-        if (entry.traces[subIdx]) bodyParts.push(entry.traces[subIdx]!);
+        if (entry.traces[subIdx]) callouts.push(entry.traces[subIdx]!);
+        return {
+          time: formatClockStamp(run.started_at || entry.createdAt),
+          agent: agentLabels[run.agent] ?? run.agent,
+          model: rm.model,
+          effort: rm.effort,
+          outcome,
+          summary: cleanCollabSummaryLine(
+            run.agent_reply || (subIdx === 0 ? summaryText : "") || run.error || "",
+            outcome,
+          ),
+          callouts,
+        };
       });
+      bodyParts.push(formatCollaborationCallout(collabEntries, labels));
     } else {
       if (entry.promptCallout) bodyParts.push(entry.promptCallout);
-      bodyParts.push(replyBlock, ...entry.traces);
+      if (replyBlock) bodyParts.push(replyBlock);
+      bodyParts.push(...entry.traces);
     }
     return {
       createdAt: entry.createdAt,
@@ -1452,7 +1724,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         entry.heading,
         modelCallout,
         ...(entry.planNote ? [entry.planNote] : []),
-        ...(isolateSubs && entry.hasReceipt ? [] : [summaryText]),
+        summaryText,
         ...bodyParts,
       ],
     };
@@ -1483,6 +1755,9 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         ),
       );
       const dispatchCallout = callout("dispatch", "传达命令", message(dispatchBody), true);
+      const handoffCallout = payload.handoffBody?.trim()
+        ? formatHandoffAppendixCallout(payload.handoffTitle, payload.handoffBody, labels)
+        : "";
       const prev = timeline.at(-1);
       if (prev?.isWebPlan && prev.webAuthor === row.agent_id) {
         prev.createdAt = row.created_at;
@@ -1493,6 +1768,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
           timestamp: formatLocalTimestamp(row.created_at),
         });
         prev.parts.push(dispatchCallout);
+        if (handoffCallout) prev.parts.push(handoffCallout);
       } else {
         timeline.push({
           createdAt: row.created_at,
@@ -1505,16 +1781,20 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
             modelCallout,
             summaryLine,
             dispatchCallout,
+            ...(handoffCallout ? [handoffCallout] : []),
           ],
         });
       }
       continue;
     }
     const bodyText = payload.note ? formatBulletedSummary(payload.note) : "";
+    const handoffCallout = payload.handoffBody?.trim()
+      ? formatHandoffAppendixCallout(payload.handoffTitle, payload.handoffBody, labels)
+      : "";
     const attachmentCallout = payload.attachmentBody?.trim()
       ? formatAttachmentCallout(payload.attachmentTitle, payload.attachmentBody, payload.attachmentLang, labels)
       : "";
-    if (!bodyText?.trim() && !attachmentCallout) continue;
+    if (!bodyText?.trim() && !handoffCallout && !attachmentCallout) continue;
     timeline.push({
       createdAt: row.created_at,
       order: rounds.length + row.id,
@@ -1527,6 +1807,7 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         }),
         modelCallout,
         ...(bodyText?.trim() ? [message(bodyText)] : []),
+        ...(handoffCallout ? [handoffCallout] : []),
         ...(attachmentCallout ? [attachmentCallout] : []),
       ],
     });
@@ -1546,7 +1827,10 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
       ? `- ${shortLine || "待继续推进"}（详见 [[#${latestAnchorTitle}|最新进展]]）`
       : `- ${shortLine || "待继续推进"}`;
   })();
-  sections[nextCheckpointIndex] = checkpoint(
+  const latest = timeline[0];
+  sections[doneIndex] = checkpoint("done", final ? callout("evidence", zh ? "交付物" : "Deliverables",
+    changedFiles.length ? changedFiles.join("、") : (result ? (zh ? "本轮回复（见执行记录）" : "Recorded reply") : (zh ? "未登记交付物" : "Not recorded"))) : "");
+  sections[nextCheckpointIndex] = final ? checkpoint("next", "") : checkpoint(
     "next",
     running
       ? callout(
@@ -1560,12 +1844,62 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
         ? callout("next", labels.next, reviewNext)
         : compactPreservedNext
           ? callout("next", labels.next, compactPreservedNext)
-          : "",
+          : callout("next", labels.next, zh ? "待明确" : "Pending"),
   );
+  const userMessages = messages.filter(m => m.role === "user");
+  const offsets: number[] = [];
+  let archive = rawCheckpoint(previous, "archive");
+  const known = new Set(expandArchive(vault,task.id,archive).match(/\/[a-f0-9]{64}\.md>/g) ?? []);
+  const priorText = previous.replaceAll("\r\n", "\n");
   timeline.forEach((entry, index) => {
+    offsets.push(sections.length);
     if (index > 0) sections.push("---");
-    sections.push(...entry.parts);
+    const [heading, model, ...rest] = entry.parts;
+    const matched = rounds[entry.order]?.heading === heading ? rounds[entry.order] : undefined;
+    if (matched) {
+      const captured = matched.runList.filter(run => run.effective_prompt || run.agent_reply);
+      const hasCollab = rest.some(item => /^> \[!ad-collab\]-/m.test(item));
+      if (captured.length && !hasCollab) {
+        const original = userMessages[matched.round - 1];
+        if (matched.promptCallout && original && captured.some(run => run.effective_prompt === original.content)) {
+          const duplicate = rest.indexOf(matched.promptCallout);
+          if (duplicate >= 0) rest.splice(duplicate, 1);
+        }
+        rest.push(...captured.flatMap((run, idx) => runExchange(run, labels, workspace, idx)));
+      }
+    }
+    const plain = rest.filter(item => !/^(?:> |### |<div)/.test(item));
+    const subject = matched ? (matched.summary ? "执行回执" : "等待回复") : "交接说明";
+    const fallback = subject + " · " + title;
+    const line = compactProgress([matched?.summary, ...plain].filter(Boolean).join("\n"), zh ? fallback : "Round updated.", labels);
+    const header = [heading!, "- " + line, model!];
+    // DB mirrors regenerate on every sync. Reuse a legacy rendering only on an
+    // exact match, including its receipt, so late replies still reach the card.
+    if (previous) {
+      const legacy = [...header];
+      for (const item of rest) {
+        if (item.replace(/^-\s*/, "").trim() === line) continue;
+        legacy.push(plain.includes(item) ? callout("trace", zh ? "执行细节" : "Details", item, true)
+          : item.replace(/^(> (?:> )*)\[!ad-trace\]- 执行细节$/gm, "$1[!ad-trace]- 过程细节"));
+      }
+      const body = legacy.join("\n\n");
+      const archived = known.size && known.has("/" + createHash("sha256").update("---\n\n" + body + "\n").digest("hex") + ".md>");
+      if (archived || priorText.includes("\n" + body + "\n")) {
+        sections.push(...legacy);
+        return;
+      }
+    }
+    sections.push(...header);
+    for (const item of rest) {
+      if (item.replace(/^-\s*/, "").trim() === line) continue;
+      if (!plain.includes(item)) sections.push(item);
+      else {
+        const delta = progressDelta(item, line, entry === latest && !final ? preservedNext || "" : "");
+        if (delta) sections.push(callout("trace", labels.callouts.trace, delta, true));
+      }
+    }
   });
+  const endTimeline = sections.length;
   sections.push("---", "# " + labels.details);
   const constraints = checkpointBody(previous, "constraints") || latestWebField("constraints") || manualBlock(manual, ["方案与关键约束", "关键约束", "方案", "Constraints"]);
   if (constraints) {
@@ -1577,8 +1911,11 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     const formattedAcceptance = formatStructuredProse(message(acceptance)) || message(acceptance);
     sections.push(checkpoint("acceptance", callout("acceptance", labels.callouts.acceptance, formattedAcceptance)));
   }
+  const priorEvidence = checkpointBody(previous, "evidence");
+  const evidence = result ? outcomeItems(sanitizeFileLinks(result, workspace), labels) : "";
   sections.push(checkpoint("evidence", callout("reference", labels.callouts.evidence,
-    result ? outcomeItems(sanitizeFileLinks(result, workspace), labels) : "- 执行回执与运行日志见下方记录。", true)));
+    [priorEvidence, evidence && !priorEvidence.includes(evidence) ? evidence : ""].filter(Boolean).join("\n") ||
+      "- 执行回执与运行日志见执行记录。", true)));
   const contextBody = [
     `- **任务句柄**：\`${code || task.id}\` · \`${task.id}\` · 状态 \`${task.status}\``,
     `- **执行上下文**：端 \`${task.agent}\` · 模型 \`${modelInfo.model || "default"}\` · 工作区 \`${workspace}\``,
@@ -1586,13 +1923,25 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
     `- **轮次与命令**：累计 ${runs.length} 轮运行 · 待批命令 ${stagedCommandsCount} 条`,
   ].join("\n");
   sections.push(checkpoint("context", callout("context", labels.callouts.context, contextBody, true)));
+  for (const key of ["resume","artifacts","lifecycle","external-jobs"]) {
+    const saved = rawCheckpoint(previous, key);
+    if (saved) sections.push(saved);
+  }
   const experiment = rawCheckpoint(previous, "experiment");
   if (experiment) sections.push(experiment);
   if (reviews.length) sections.push(callout("trace", "历史复核", reviews.map(review => {
     const delivery = review.delivery_round ? "第 " + review.delivery_round + " 轮" : "旧卡（轮次未标注）";
     return delivery + " · " + reviewLabels[review.status] + (review.reviewer ? " · " + review.reviewer : "");
   }).join("\n"), true));
-  sections.push(manual);
+  // Keep free-form paragraphs outside managed blocks when rebuilding a DB-owned mirror.
+  // In particular, a note appended after the log link must survive the next sync.
+  const free = previous.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n/, "")
+    .replace(/^<!-- ad:([\w-]+) -->\r?\n[\s\S]*?^<!-- \/ad:\1 -->/gm, "")
+    .replace(/^## 暂存命令\r?\n[\s\S]*?(?=^\[打开运行日志\])/m, "");
+  const generated = new Set(sections.join("\n\n").split(/\r?\n\r?\n/).map(block => block.trim()));
+  const additions = free.split(/\r?\n\r?\n/).map(block => block.trim()).filter(block =>
+    block && !generated.has(block) && !/^(?:<!--|<div |---$|# |## \d{4}-|### Subagent |>\s*\[!ad-|\[打开运行日志\])/.test(block));
+  sections.push(additions.length ? manual.replace(manualEnd, () => additions.join("\n\n") + "\n" + manualEnd) : manual);
   if (commands.length) {
     const table = [
       "| ID | 状态 | 用途 | 外部引用 | 结果摘要 |",
@@ -1605,6 +1954,21 @@ function renderNote(task: TaskNoteRow, commands: StagedCommandRecord[], projectR
   }
   const logUrl = pathToFileURL(resolve(projectRoot, task.log_path)).href;
   sections.push(`[打开运行日志](<${logUrl}>)`);
+  if (offsets.length > 3 && (offsets.length > 8 || Buffer.byteLength(sections.slice(offsets[0], endTimeline).join("\n\n")) > 32768 || archive)) {
+    const links: string[] = [];
+    for (let i = 3; i < offsets.length; i++) {
+      const body = sections.slice(offsets[i], offsets[i+1] ?? endTimeline).join("\n\n") + "\n";
+      const uri = archiveEntry(vault, task.id, body);
+      const key = uri.slice(uri.lastIndexOf("/")) + ">";
+      if (known.has(key)) continue;
+      known.add(key);
+      links.push("> - [" + (zh ? "历史" : "History") + "](<" + uri + ">)");
+    }
+    sections.splice(offsets[3]!, endTimeline - offsets[3]!);
+    const prior = archive ? archive.split("\n").slice(1,-1).join("\n") : "> [!ad-trace]- " + (zh ? "完整历史" : "History");
+    archive = checkpoint("archive", paginateArchive(vault,task.id,[prior,...links].join("\n"), zh ? "历史" : "History"));
+  }
+  if (archive) sections.push(archive);
   return sections.join("\n\n") + "\n";
 }
 
@@ -1669,7 +2033,7 @@ export function syncObsidianTaskNote(
   taskId: string,
   projectRoot: string,
   obsidianRoot = process.env.AGENTDECK_OBSIDIAN_DIR,
-  options: { code?: string; stateDir?: string; projectRoutingPath?: string } = {},
+  options: { code?: string; stateDir?: string; projectRoutingPath?: string; projectName?: string } = {},
 ): string | undefined {
   if (!obsidianRoot) return undefined;
   const stateDir = getAgentDeckPaths(projectRoot, options.stateDir).agentDeckDir;
@@ -1683,7 +2047,7 @@ export function syncObsidianTaskNote(
     database.exec("BEGIN IMMEDIATE");
     const task = database.prepare(`
       SELECT id, project_name, title, status, agent, model_tier, model_override, observed_model, effort,
-             source_root, worktree_path, session_id, caller_agent,
+             created_by, updated_by, source_root, worktree_path, session_id, caller_agent,
              prompt, result, error, log_path, mirror_path, no_card, anchor_json, parent_id, changed_files_json, permission, created_at, updated_at
       FROM tasks WHERE id = ?
     `).get(taskId) as unknown as TaskNoteRow | undefined;
@@ -1695,7 +2059,8 @@ export function syncObsidianTaskNote(
 
     const commands = readStagedCommands(database, { taskId });
     const source = task.source_root ?? projectRoot;
-    const candidate = candidateProject(source, loadProjectRoutes(projectRoot, options.projectRoutingPath, stateDir), projectRoot);
+    const routes = loadProjectRoutes(projectRoot, options.projectRoutingPath, stateDir);
+    const candidate = candidateProject(source, routes, projectRoot);
 
     const lang = resolveDeckLang({ projectRoot, vaultRoot: obsidianRoot, stateDir });
     const labels = deckLabels[lang];
@@ -1704,9 +2069,16 @@ export function syncObsidianTaskNote(
     const assignedProject = task.project_name && (aliases[task.project_name] ?? task.project_name);
     const existingProjectCard = Object.values(deckLabels).some(label => task.mirror_path?.startsWith(label.projects + "/"));
     // Project routing derives from the workspace and verified deliveries.
-    task.project_name = options.code
+    task.project_name = options.projectName ?? (options.code
       ? candidate ?? assignedProject ?? null
-      : assignedProject === candidate || existingProjectCard ? assignedProject : null;
+      : assignedProject === candidate || existingProjectCard ? assignedProject : null);
+    if (task.mirror_path && !existingProjectCard && task.project_name && !options.code && !options.projectName) {
+      const name = task.project_name;
+      const registered = routes.roots?.[name] || routes.codes?.[name] || Object.values(routes.aliases ?? {}).includes(name);
+      if (!registered && !existsSync(join(obsidianRoot, labels.projects, safeSegment(name, labels.project)))) {
+        task.project_name = null;
+      }
+    }
     let original = task.mirror_path ? safeDestination(obsidianRoot, task.mirror_path) : undefined;
     const readOwned = (path: string) => {
       if (!existsSync(path)) return undefined;
@@ -1723,11 +2095,27 @@ export function syncObsidianTaskNote(
     }
     const oldHeader = oldText && /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(oldText);
     const fields = oldHeader ? (parse(oldHeader[1]!) ?? {}) as Record<string, unknown> : {};
-    if (fields.source === "python" && original) {
+    if (original && (fields.source === "python" || isCoordinatorCardKind(fields.ad_type))) {
       // Python-owned card (history lives in the Markdown file): the SQLite row is only a lineage
       // placeholder/mirror, so never re-render the card from the database.
       database.exec("COMMIT");
       return original;
+    }
+    if (oldText && typeof fields.status === "string" && typeof fields.updated_at === "string") {
+      const mdMs = Date.parse(fields.updated_at);
+      const dbMs = Date.parse(task.updated_at);
+      if (Number.isFinite(mdMs) && Number.isFinite(dbMs) && mdMs > dbMs) {
+        const mdPrimary = canonicalCardStatus(fields.status);
+        const dbStatus = mdPrimary === "open" ? "queued" : mdPrimary === "in_progress" ? "running" : mdPrimary;
+        const mdUpdatedBy = typeof fields.updated_by === "string" && fields.updated_by.trim()
+          ? fields.updated_by.trim()
+          : task.updated_by;
+        task.status = dbStatus;
+        task.updated_at = fields.updated_at;
+        task.updated_by = mdUpdatedBy;
+        database.prepare("UPDATE tasks SET status = ?, updated_at = ?, updated_by = ? WHERE id = ?")
+          .run(dbStatus, fields.updated_at, mdUpdatedBy ?? null, taskId);
+      }
     }
     const assigned = reserveTaskCode(obsidianRoot, task.id, task.project_name ?? "", task.parent_id ?? undefined, options.code, options.projectRoutingPath, stateDir);
     if (assigned.parent && !task.project_name) {
@@ -1751,11 +2139,19 @@ export function syncObsidianTaskNote(
     const previous = oldText ?? targetText ?? "";
     const manual = manualSection(previous);
     const extra: NoteMetadata = { code: assigned.code };
+    const effectiveCardStatus = canonicalCardStatus(task.status);
+    if (!["completed", "closed", "cancelled"].includes(effectiveCardStatus)) {
+      for (const flagKey of ["blocked", "async", "orphaned", "needs_reassignment", "needs_decision"] as const) {
+        if (fields[flagKey] === true) extra[flagKey] = true;
+      }
+    }
     const relations: TaskRelations = {};
+    const existingParent = typeof fields.parent === "string" && fields.parent.trim() ? fields.parent.trim() : undefined;
+    const coordinator = existingParent ? findVaultCard(obsidianRoot, existingParent, stateDir) : undefined;
+    const parentCode = coordinator?.adType === "sub_hub" ? existingParent : assigned.parent ?? existingParent;
     for (const key of Object.keys(relationLabels)) {
-      const value = key === "parent"
-        ? [fields.parent, assigned.parent, task.parent_id]
-        : fields[key];
+      const value = key === "parent" ? (coordinator?.adType === "sub_hub" ? parentCode
+        : [fields.parent, assigned.parent, task.parent_id]) : fields[key];
       const values = Array.isArray(value) ? value : [value];
       const normalized = values
         .filter((entry): entry is string => {
@@ -1772,7 +2168,6 @@ export function syncObsidianTaskNote(
         }
       }
     }
-    const parentCode = assigned.parent ?? (typeof fields.parent === "string" && fields.parent.trim() ? fields.parent.trim() : undefined);
     if (parentCode) extra.parent = parentCode;
     if (Array.isArray(fields.merged_task_ids)) {
       const mergedIds = fields.merged_task_ids.filter((entry): entry is string => typeof entry === "string" && Boolean(entry.trim()));
@@ -1813,7 +2208,7 @@ export function syncObsidianTaskNote(
       if (!current) database.prepare("INSERT INTO task_reviews(task_id,delivery_round,status,reviewer) VALUES(?,?,'pending',?)")
         .run(taskId, round, extra.reviewer_agent ?? null);
     }
-    const runs = database.prepare("SELECT agent, model, effort, model_tier, status, started_at, finished_at, resumed, usage_json, error FROM task_runs WHERE task_id=? ORDER BY id").all(taskId) as unknown as Run[];
+    const runs = database.prepare("SELECT id, effective_prompt, agent_reply, transfer_reason, agent, model, effort, model_tier, status, started_at, finished_at, resumed, usage_json, error FROM task_runs WHERE task_id=? ORDER BY id").all(taskId) as unknown as Run[];
     const webNotes = database.prepare("SELECT id, agent_id, kind, content, created_at FROM task_web_notes WHERE task_id=? ORDER BY id").all(taskId) as unknown as WebNoteRow[];
     const pendingHandoffNotice = database
       .prepare("SELECT 1 FROM notices WHERE task_id = ? AND kind = 'web_handoff' AND delivered_at IS NULL LIMIT 1")
@@ -1826,10 +2221,12 @@ export function syncObsidianTaskNote(
       FROM tasks WHERE parent_id = ? AND COALESCE(no_card, 0) = 1 ORDER BY created_at, id`).all(taskId) as unknown as Array<Omit<NoCardChild, "runs">>)
       .map((child) => ({
         ...child,
-        runs: database.prepare("SELECT agent, model, effort, model_tier, status, started_at, finished_at, usage_json, error FROM task_runs WHERE task_id=? ORDER BY id")
+        messages: database.prepare("SELECT role, content, created_at FROM task_messages WHERE task_id=? ORDER BY id")
+          .all(child.id) as unknown as Message[],
+        runs: database.prepare("SELECT id, effective_prompt, agent_reply, transfer_reason, agent, model, effort, model_tier, status, started_at, finished_at, usage_json, error FROM task_runs WHERE task_id=? ORDER BY id")
           .all(child.id) as unknown as NoCardChild["runs"],
       }));
-    const content = renderNote(task, commands, projectRoot, messages, runs, manual, extra, reviews.filter(review => review.delivery_round !== round), relationsSection(relations, obsidianRoot, labels), previous, webNotes, children, labels, inbox);
+    const content = renderNote(obsidianRoot, task, commands, projectRoot, messages, runs, manual, extra, reviews.filter(review => review.delivery_round !== round), relationsSection(relations, obsidianRoot, labels), previous, webNotes, children, labels, inbox);
     if (original && original !== target && oldText !== undefined) {
       mkdirSync(dirname(target), { recursive: true });
       if (existsSync(target)) throw new Error("重分类目标已存在，请核对卡片");
@@ -1845,7 +2242,11 @@ export function syncObsidianTaskNote(
     database.prepare("UPDATE tasks SET mirror_path = ?, project_name = ? WHERE id = ?").run(mirrorPath, task.project_name, taskId);
     database.exec("COMMIT");
     try {
-      refreshWorkbench(projectRoot, obsidianRoot);
+      // A mirror write affects its source and destination directories, including an inbox promotion.
+      const projects = new Set([fields.project, task.project_name].filter(
+        (project): project is string => typeof project === "string" && Boolean(project.trim()),
+      ));
+      refreshWorkbench(projectRoot, obsidianRoot, undefined, undefined, projects);
     } catch {
       // Best-effort workbench refresh.
     }
@@ -1872,4 +2273,114 @@ export function rebuildObsidianTaskNotes(
     database.close();
   }
   return taskIds.map((taskId) => syncObsidianTaskNote(taskId, projectRoot, obsidianRoot)).filter((p): p is string => Boolean(p));
+}
+
+/** Rebuild or sync the SQLite `tasks` query index from Markdown vault cards without touching runtime tables. */
+export function rebuildTaskIndexFromCards(
+  projectRoot: string,
+  obsidianRoot = process.env.AGENTDECK_OBSIDIAN_DIR,
+  stateDir?: string,
+): { scanned: number; inserted: number; updated: number; skipped: number } {
+  if (!obsidianRoot) return { scanned: 0, inserted: 0, updated: 0, skipped: 0 };
+  const resolvedStateDir = getAgentDeckPaths(projectRoot, stateDir).agentDeckDir;
+  const nowIso = new Date().toISOString();
+  let scanned = 0;
+  let inserted = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  const database = openDatabase(projectRoot, resolvedStateDir);
+  try {
+    database.exec("BEGIN IMMEDIATE");
+    // Scan cards and re-read frontmatter inside the SQLite write lock so concurrent writers cannot drift.
+    const cards = listVaultCards(obsidianRoot, resolvedStateDir);
+    const selectStmt = database.prepare("SELECT id, updated_at FROM tasks WHERE id = ?");
+    const insertStmt = database.prepare(`
+      INSERT INTO tasks (
+        id, agent, prompt, status, project_name, title,
+        task_file, log_path, source_root, mirror_path, no_card, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, 0, ?, ?)
+    `);
+    const updateStmt = database.prepare(`
+      UPDATE tasks
+      SET status = ?, title = COALESCE(?, title), prompt = CASE WHEN id LIKE 'plan-%' THEN COALESCE(?, prompt) ELSE prompt END, project_name = ?, mirror_path = ?, updated_at = ?
+      WHERE id = ?
+    `);
+
+    for (const card of cards) {
+      scanned += 1;
+      if (isCoordinatorCardKind(card.adType) || !card.taskId) {
+        skipped += 1;
+        continue;
+      }
+      let fm: Record<string, unknown> = {};
+      try {
+        const text = readFileSync(safeDestination(obsidianRoot, card.relativePath), "utf8");
+        const header = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+        if (header?.[1]) {
+          const parsed = parse(header[1]) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            fm = parsed as Record<string, unknown>;
+          }
+        }
+      } catch {
+        // Fallback cleanly to card summary metadata.
+      }
+      const freshStatus = typeof fm.status === "string" && fm.status.trim() ? fm.status.trim().toLowerCase() : card.status;
+      const freshTitle = typeof fm.title === "string" && fm.title.trim() ? fm.title.trim() : card.title;
+      const freshProject = typeof fm.project === "string" && fm.project.trim() ? fm.project.trim() : card.project;
+      const freshUpdatedAt = typeof fm.updated_at === "string" && fm.updated_at.trim() ? fm.updated_at.trim() : card.updatedAt;
+      const primaryStatus = canonicalCardStatus(freshStatus);
+      const dbStatus = primaryStatus === "open" ? "queued" : primaryStatus === "in_progress" ? "running" : primaryStatus;
+      const updatedAt = freshUpdatedAt ?? nowIso;
+      const createdAt = typeof fm.created_at === "string" && fm.created_at.trim() ? fm.created_at.trim() : updatedAt;
+      const agent = typeof fm.agent === "string" && fm.agent.trim() ? fm.agent.trim() : "codex";
+
+      const existing = selectStmt.get(card.taskId) as { id: string; updated_at: string } | undefined;
+      if (!existing) {
+        insertStmt.run(
+          card.taskId,
+          agent,
+          freshTitle,
+          dbStatus,
+          freshProject ?? null,
+          freshTitle,
+          card.relativePath,
+          card.workspace ?? projectRoot,
+          card.relativePath,
+          createdAt,
+          updatedAt,
+        );
+        inserted += 1;
+      } else {
+        const dbMs = Date.parse(existing.updated_at);
+        const cardMs = Date.parse(updatedAt);
+        if (Number.isFinite(dbMs) && Number.isFinite(cardMs) && dbMs > cardMs) {
+          skipped += 1;
+          continue;
+        }
+        updateStmt.run(
+          dbStatus,
+          freshTitle || null,
+          freshTitle || null,
+          freshProject ?? null,
+          card.relativePath,
+          updatedAt,
+          card.taskId,
+        );
+        updated += 1;
+      }
+    }
+    database.exec("COMMIT");
+    return { scanned, inserted, updated, skipped };
+  } catch (error) {
+    try {
+      database.exec("ROLLBACK");
+    } catch {
+      // Preserve original error.
+    }
+    throw error;
+  } finally {
+    database.close();
+  }
 }

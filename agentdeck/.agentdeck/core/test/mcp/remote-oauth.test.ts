@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadRemoteMcpConfig } from "../../src/mcp/remote-config.js";
-import { hashSecretScrypt, verifyScryptHash } from "../../src/mcp/remote-oauth.js";
+import { capModeByScopes, hashSecretScrypt, verifyScryptHash } from "../../src/mcp/remote-oauth.js";
 import { startRemoteMcpServer, type RunningRemoteMcpServer } from "../../src/mcp/remote-server.js";
 
 function pkcePair(): { verifier: string; challenge: string } {
@@ -172,10 +172,14 @@ describe("Deck Core Remote MCP OAuth 2.1", () => {
     ]) {
       const res = await fetch(`${server.baseUrl}${wkPath}`);
       assert.equal(res.status, 200);
-      const body = await res.json() as { resource: string; authorization_servers: string[] };
+      const body = await res.json() as { resource: string; authorization_servers: string[]; scopes_supported: string[] };
       assert.equal(body.resource, "https://mcp.example.ts.net/mcp");
       assert.deepEqual(body.authorization_servers, ["https://mcp.example.ts.net"]);
+      assert.deepEqual(body.scopes_supported, ["readonly", "review", "brain", "orchestrate"]);
     }
+
+    assert.equal(capModeByScopes("brain", ["readonly", "review", "orchestrate"]), "brain");
+    assert.equal(capModeByScopes("orchestrate", ["readonly", "review", "brain"]), "brain");
 
     const asRes = await fetch(`${server.baseUrl}/.well-known/oauth-authorization-server`);
     assert.equal(asRes.status, 200);
@@ -185,7 +189,9 @@ describe("Deck Core Remote MCP OAuth 2.1", () => {
       grant_types_supported: string[];
       code_challenge_methods_supported: string[];
       revocation_endpoint: string;
+      scopes_supported: string[];
     };
+    assert.deepEqual(asMeta.scopes_supported, ["readonly", "review", "brain", "orchestrate"]);
     assert.equal(asMeta.issuer, "https://mcp.example.ts.net");
     assert.deepEqual(asMeta.response_types_supported, ["code"]);
     assert.deepEqual(asMeta.grant_types_supported, ["authorization_code", "refresh_token"]);

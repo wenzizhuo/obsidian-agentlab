@@ -1,6 +1,6 @@
 'use strict';
 
-const PROJECT_GALAXY_PALETTE = ['#B4A7F5', '#7EC8A0', '#7FB4CA', '#D98FA0', '#E0A370', '#8CC8C4', '#C4B382', '#A3B8D9'];
+const PROJECT_GALAXY_PALETTE = ['#B59AF2', '#79B6F2', '#78D5A8', '#E9AC78', '#E787A1', '#67CFD8', '#D6C285', '#9AB4E6'];
 const DASHBOARD_COLOR = '#E6C384';
 const INBOX_COLOR = '#565F73';
 const INBOX_FILTER_KEY = '__inbox__';
@@ -89,12 +89,45 @@ function extractCodeFromPath(filePath) {
   return /^([a-z]{2,4}-[a-z0-9.]+)_/i.exec(basename(filePath))?.[1].toLowerCase() || '';
 }
 
-function isExcludedGraphFile(filePath, frontmatter) {
+const { lifecycle } = require('../../../.agentdeck/lifecycle.cjs');
+
+function historyKind(fm) {
+  if (!fm) return 'current';
+  if (fm.ad_type === 'sub_hub') return fm.status === 'archived' ? 'history' : 'current';
+  const state = lifecycle({ status: fm.status, reviewStatus: fm.review_status });
+  return state.status === 'cancelled' ? 'cancelled' : state.group === 'history' ? 'history' : 'current';
+}
+
+function historyOptions(settings = {}, surface = 'graph') {
+  const showHistory = surface === 'local' || (surface === 'explorer'
+    ? settings.showExplorerHistory !== false : settings.showGraphHistory !== false);
+  return { showHistory, showCancelled: settings.showCancelledTasks === true };
+}
+
+function hiddenByHistory(fm, options = {}) {
+  const kind = historyKind(fm);
+  return kind === 'cancelled' ? !options.showCancelled : kind === 'history' && options.showHistory === false;
+}
+
+function graphSearch(search, options) {
+  // Only manage AgentDeck's trailing filters. Preserve custom text and project queries.
+  const cancelled = '-[status:cancelled]';
+  const history = '-[status:closed] -[status:archived] -([status:completed] [review_status:passed])';
+  let base = String(search || '').trim();
+  for (const suffix of [history, cancelled]) {
+    if (base === suffix || base.endsWith(' ' + suffix)) base = base.slice(0, -suffix.length).trimEnd();
+  }
+  return [base, !options.showCancelled && cancelled, !options.showHistory && history].filter(Boolean).join(' ');
+}
+
+function isExcludedGraphFile(filePath, frontmatter, options) {
   const path = norm(filePath);
   return !/\.md$/i.test(path) ||
     /^(?:\.obsidian|\.agentdeck)\//i.test(path) ||
     /^(?:AGENTS\.md|CLAUDE\.md|任务索引\.base|Tasks\.base)$/i.test(filename(path)) ||
-    String(frontmatter?.status || '').trim().toLowerCase() === 'cancelled';
+    /^docs\/\.?demo-vault\/(?:en|zh)\//i.test(path) ||
+    /^docs\/(?:en|zh)\/(?:01-quick-start|02-remote-tailscale|03-advanced)\.md$/i.test(path) ||
+    hiddenByHistory(frontmatter, options);
 }
 
 function classifyNode(item) {
@@ -102,7 +135,7 @@ function classifyNode(item) {
   const fm = item.frontmatter;
   if (path === '工作台.md' || path === 'Dashboard.md') return 'dashboard';
   if (/^(?:项目|Projects)\/([^/]+)\/\1\.md$/.test(path) || fm?.ad_type === 'project_hub') return 'project_hub';
-  if (fm?.code || fm?.task_id || /^(?:.*\/)?[a-z]{2,4}-[a-z0-9.]+_.+\.md$/i.test(path)) return 'card';
+  if (fm?.ad_type === 'sub_hub' || fm?.code || fm?.task_id || /^(?:.*\/)?[a-z]{2,4}-[a-z0-9.]+_.+\.md$/i.test(path)) return 'card';
   return 'other';
 }
 
@@ -233,6 +266,10 @@ function buildGraphTopology(items, options = {}) {
     for (const alias of list(node.frontmatter.aliases).concat(list(node.frontmatter.alias))) {
       indexFirst(byAlias, norm(alias).toLowerCase(), node);
     }
+    for (const oldPath of list(node.frontmatter.legacy_paths).concat(list(node.frontmatter.initial_card))) {
+      indexFirst(byPath, norm(oldPath), node);
+      indexFirst(byBasename, basename(oldPath).toLowerCase(), node);
+    }
     indexFirst(byTaskId, String(node.frontmatter.task_id || ''), node);
     indexFirst(byTaskId, String(node.dbTaskId || ''), node);
     indexFirst(byBasename, basename(node.path).toLowerCase(), node);
@@ -250,10 +287,30 @@ function buildGraphTopology(items, options = {}) {
     return project;
   }
 
+  // Retain coordinator ancestors of current cards even when the hub is archived.
+  const hubs = new Map();
+  const needed = new Set();
+  for (const item of items) {
+    const fm = item.frontmatter || {};
+    if (fm.ad_type !== 'sub_hub') continue;
+    for (const key of [fm.code, fm.task_id, ...list(fm.aliases), item.path, basename(item.path || '')]) {
+      if (key) hubs.set(String(key).toLowerCase(), fm);
+    }
+  }
+  for (const item of items) {
+    if (hiddenByHistory(item.frontmatter, options)) continue;
+    let parent = item.frontmatter?.parent;
+    while (parent) {
+      const hub = hubs.get(referenceKey(parent).toLowerCase());
+      if (!hub || needed.has(hub)) break;
+      needed.add(hub);
+      parent = hub.parent;
+    }
+  }
   for (const item of items) {
     const path = norm(item.path || item.id);
     const fm = item.frontmatter || {};
-    if (isExcludedGraphFile(path, fm)) continue;
+    if (isExcludedGraphFile(path, fm, needed.has(fm) ? { ...options, showHistory: true } : options)) continue;
     const id = item.id || path;
     if (nodeMap.has(id)) continue;
     const kind = classifyNode(item);
@@ -272,7 +329,8 @@ function buildGraphTopology(items, options = {}) {
     const title = String(fm.title || (kind === 'card' ? cardTitle(base, extractCodeFromPath(path) || code) : base));
     addNode({
       id, path, basename: base, kind, code, title, frontmatter: fm, project: projectName,
-      status: String(fm.status || ''), virtual: false,
+      adType: kind === 'project_hub' ? 'project_hub' : fm.ad_type === 'sub_hub' ? 'sub_hub' : kind === 'card' ? 'task' : null,
+      status: String(fm.status || ''), historical: historyKind(fm) !== 'current', virtual: false,
       dbTaskId, dbParentId: item.dbParentId || dbTask?.parentId || dbTask?.parent_id ||
         dbById?.parentId || dbById?.parent_id,
       updatedAtMs: parseTimestampMs(fm.updated_at, item.mtime || item.ctime || 0),
@@ -339,16 +397,19 @@ function buildGraphTopology(items, options = {}) {
     const parentRef = referenceKey(node.frontmatter.parent);
     const explicitParent = /^(?:dashboard|工作台)(?:\.md)?$/i.test(parentRef) ? null : resolve(parentRef);
     const dbParent = resolveDbParent(node.dbParentId);
-    const codeParent = prefixParent(node.code);
+    // Keep legacy filename inference out of managed execution hierarchies.
+    const codeParent = node.frontmatter.task_id ? undefined : prefixParent(node.code);
 
     const isCard = (cand) => Boolean(cand && cand.kind === 'card');
     const isOther = (cand) => Boolean(cand && cand.kind !== 'project_hub' && cand.kind !== 'card');
     let chosen = null;
-    if (isCard(explicitParent)) {
+    if (explicitParent?.adType === 'sub_hub' && explicitParent.project !== node.project) {
+      chosen = null;
+    } else if (isCard(explicitParent)) {
       chosen = createsCycle(node, explicitParent) ? null : explicitParent;
-    } else if (isCard(dbParent)) {
+    } else if (isCard(dbParent) && dbParent.adType !== 'sub_hub') {
       chosen = createsCycle(node, dbParent) ? null : dbParent;
-    } else if (isCard(codeParent) && !createsCycle(node, codeParent)) {
+    } else if (isCard(codeParent) && codeParent.adType !== 'sub_hub' && !createsCycle(node, codeParent)) {
       chosen = codeParent;
     } else if (isOther(explicitParent) && !createsCycle(node, explicitParent)) {
       chosen = explicitParent;
@@ -568,7 +629,33 @@ function finishManualSeparation(bodies, clearance, anchor = null) {
   }
 }
 
-function seedDescendants(roots, childrenOf, clusterId, inbox) {
+// Shift siblings toward the roomier side before growing their children.
+// Open fans keep both end rays. Closed rings also compare across the seam.
+function staggerSiblings(parent, kids, closed) {
+  const count = kids.length;
+  if (count < 2) return;
+  const radii = kids.map(n => Math.hypot(n.x - parent.x, n.y - parent.y));
+  const gaps = kids.map((n, i) => {
+    const b = kids[(i + 1) % count];
+    return Math.hypot(n.x - b.x, n.y - b.y) - n.r - b.r;
+  });
+  for (const [i, n] of kids.entries()) {
+    const prev = (i + count - 1) % count, next = (i + 1) % count;
+    const r = radii[i];
+    const turn = !closed && (!i || i === count - 1) ? 0 :
+      Math.max(-0.10, Math.min(0.10, (gaps[i] - gaps[prev]) * 0.32 / r));
+    const angle = Math.atan2(n.y - parent.y, n.x - parent.x) + turn;
+    const near = Math.min(gaps[prev], gaps[i]);
+    const offset = Math.max(0, Math.min(3.5, (12 - near) * 0.15));
+    const outward = r > (radii[prev] + radii[next]) / 2 || (r === radii[prev] && i % 2);
+    const length = Math.max(parent.r + n.r + 7, r + (outward ? offset : -offset));
+    n.x = parent.x + length * Math.cos(angle);
+    n.y = parent.y + length * Math.sin(angle);
+    if (closed) n.restLength = length;
+  }
+}
+
+function seedInboxDescendants(roots, childrenOf, clusterId) {
   const members = [...roots];
   const links = [];
   for (const root of roots) root.clusterId = clusterId;
@@ -579,8 +666,7 @@ function seedDescendants(roots, childrenOf, clusterId, inbox) {
     for (const [index, child] of children.entries()) {
       const angle = phase + TAU * index / children.length + 0.48 * (hashUnit('angle:' + child.id) - 0.5);
       const jitter = hashUnit('length:' + child.id);
-      const offset = inbox ? 13 + 4 * jitter + 4 * Math.sqrt(child.weight - 1)
-        : child.weight === 1 ? 11 + 5 * jitter : 16 + 7 * Math.sqrt(child.weight);
+      const offset = 13 + 4 * jitter + 4 * Math.sqrt(child.weight - 1);
       child.restLength = parent.r + child.r + offset;
       child.x = parent.x + child.restLength * Math.cos(angle);
       child.y = parent.y + child.restLength * Math.sin(angle);
@@ -588,6 +674,7 @@ function seedDescendants(roots, childrenOf, clusterId, inbox) {
       members.push(child);
       links.push({ parent, child });
     }
+    staggerSiblings(parent, children, true);
   }
   return { members, links };
 }
@@ -646,7 +733,7 @@ function makeInboxGalaxy(roots, childrenOf, id, angle) {
     node.x = distance * Math.cos(theta);
     node.y = distance * Math.sin(theta);
   }
-  const { members, links } = seedDescendants(roots, childrenOf, id, true);
+  const { members, links } = seedInboxDescendants(roots, childrenOf, id);
   relaxLocal(members, links, null, ageTargets);
   return { id, hub: null, members, weight, angle, r: memberRadius(members), x: 0, y: 0, vx: 0, vy: 0 };
 }
@@ -672,7 +759,7 @@ function seedInboxField(roots, childrenOf, id, position) {
   const members = [];
   const links = [];
   for (const [rank, root] of roots.entries()) {
-    const branch = seedDescendants([root], childrenOf, id, true);
+    const branch = seedInboxDescendants([root], childrenOf, id);
     if (branch.links.length) relaxLocal(branch.members, branch.links, root);
     const { x, y } = position(root, rank);
     for (const node of branch.members) {
@@ -834,7 +921,7 @@ function makeInboxCloud(roots, childrenOf) {
 function placeSubGalaxies(branches, belt) {
   const iterations = 75;
   for (const branch of branches) {
-    branch.orbit = belt.r + branch.r + 10;
+    branch.orbit = belt.r + branch.r + 10 + Math.min(11, branch.members.length) * hashUnit('rad:' + branch.id);
     branch.x = branch.orbit * Math.cos(branch.angle);
     branch.y = branch.orbit * Math.sin(branch.angle);
   }
@@ -935,23 +1022,194 @@ function separateSubGalaxies(branches, belt) {
   }
 }
 
-function polishProject(members, links, hub, branches) {
-  const branchOf = new Map();
-  const fixed = new Set([hub]);
-  for (const branch of branches) {
-    fixed.add(branch.parent);
-    for (const node of branch.members) branchOf.set(node, branch);
+// Test the moved fan against both the new bisector and the neighboring
+// spoke. Offsets are relative to the original parent until the move commits.
+function fanReach(a, x, y, bx, by) {
+  const dx = bx - x, dy = by - y;
+  const dist = Math.hypot(dx, dy);
+  const len2 = bx * bx + by * by;
+  let reach = 0;
+  for (const n of a.members) {
+    const u = n.x - a.x, v = n.y - a.y;
+    const projection = (u * dx + v * dy) / dist;
+    if (projection >= dist / 2) return Infinity;
+    reach = Math.max(reach, projection + n.r);
+    const t = Math.max(0, Math.min(1, ((x + u) * bx + (y + v) * by) / len2));
+    if (Math.hypot(x + u - t * bx, y + v - t * by) < n.r + 6) return Infinity;
   }
-  for (const node of members) node.vx = node.vy = 0;
-  for (let iteration = 0; iteration < 18; iteration++) {
-    for (const { parent, child } of links) pullEdge(parent, child, child.restLength, 0.18);
-    forEachPair(members, (a, b, distance, ux, uy) => {
-      const crossBranch = branchOf.get(a) !== branchOf.get(b);
-      repelNodes(a, b, distance, ux, uy, crossBranch ? CROSS_BRANCH_PADDING : LOCAL_PADDING, crossBranch ? 3 : 1);
-    });
-    const cooling = 1 - iteration / 18;
-    for (const node of members) {
-      if (!fixed.has(node)) integrate(node, 0.35 + 0.25 * cooling, 0.5 + cooling);
+  return reach;
+}
+
+function fansClear(a, x, y, b, crowded) {
+  const distance = Math.hypot(x - b.x, y - b.y);
+  if (!crowded && distance < a.r + b.r + SUB_GAP) return false;
+  const left = fanReach(a, x, y, b.x, b.y), right = fanReach(b, b.x, b.y, x, y);
+  return left + right + SUB_GAP <= distance;
+}
+
+// Balance the gap between neighboring trunks and their nearest tips.
+// A single protruding leaf should not dictate the position of a whole fan.
+function fanGap(a, b) {
+  let gap = Infinity;
+  for (const n of a.members) for (const m of b.members) {
+    gap = Math.min(gap, Math.hypot(n.x - m.x, n.y - m.y) - n.r - m.r);
+  }
+  return 0.45 * gap + 0.55 * Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function rotatedFan(a, angle) {
+  if (!angle) return a;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const rotate = n => ({x:n.x * cos - n.y * sin, y:n.y * cos + n.x * sin, r:n.r});
+  return {...rotate(a), members:a.members.map(rotate)};
+}
+
+function settleProjectFans(branches, belt) {
+  if (branches.length < 2) return;
+  const demand = branches.reduce((sum, a) => sum + 2 * Math.asin(
+    a.r / (belt.r + a.r + CROSS_BRANCH_PADDING)), 0);
+  const crowded = demand > TAU;
+  const gaps = branches.map((a, i) => fanGap(a, branches[(i + 1) % branches.length]));
+  // Two adjacent fans drifting in lockstep leave the same hole behind.
+  // Let the larger fan take the gap and keep the other on its side.
+  const shifts = gaps.map((g, i) => g - gaps[(i + gaps.length - 1) % gaps.length]);
+  const indices = new Map(branches.map((a, i) => [a, i]));
+  const order = [...branches].sort((a, b) => b.r - a.r);
+  for (const a of order) {
+    const length = Math.hypot(a.x, a.y);
+    if (!length) continue;
+    const ux = a.x / length, uy = a.y / length;
+    let inward = a.parent.r;
+    for (const n of a.members) {
+      inward = Math.max(inward, n.r - (n.x - a.x) * ux - (n.y - a.y) * uy);
+    }
+    // Retain some depth for larger branches instead of forming a uniform ring.
+    const i = indices.get(a), prev = (i + branches.length - 1) % branches.length;
+    const next = (i + 1) % branches.length;
+    const prominence = a.r - (branches[prev].r + branches[next].r) / 2;
+    const extra = crowded ? Math.min(17, Math.max(0, prominence * 1.4)) : 0;
+    let minRadius = belt.r + inward + CROSS_BRANCH_PADDING + 0.3 * (a.r - inward) + extra;
+    let delta = shifts[i];
+    const neighbor = delta > 0 ? next : prev;
+    if (crowded && Math.abs(delta) >= 4 && delta * shifts[neighbor] > 0 &&
+        Math.abs(shifts[neighbor]) >= 0.6 * Math.abs(delta) && branches[neighbor].r > a.r) {
+      minRadius = Math.min(length, minRadius + Math.min(16, Math.abs(delta)));
+      delta = -0.5 * delta;
+    }
+    const separation = b => Math.abs(Math.atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y));
+    const limit = Math.min(0.26, a.angularLimit, separation(branches[prev]) * 0.45, separation(branches[next]) * 0.45);
+    const turn = Math.abs(delta) < 4 ? 0 : Math.max(-limit, Math.min(limit, 0.8 * delta / length));
+    const margin = Math.min(0.11, limit);
+    const angles = turn ? [turn, turn / 2, 0] : [0];
+    if (crowded) angles.push(margin, -margin);
+    const trials = angles.map(angle => rotatedFan(a, angle));
+    // Try several radii and directions together. Only commit a rigid move
+    // once the fan clears every neighbor and its incoming spoke.
+    if (minRadius > length) continue;
+    const steps = 8;
+    // Give up one radial step before halving the preferred turn.
+    search: for (let cost = 0; cost < steps + trials.length; cost++) {
+      for (const [rank, trial] of trials.entries()) {
+        const step = cost - rank;
+        if (step < 0 || step > steps) continue;
+        const r = minRadius + (length - minRadius) * step / steps;
+        const x = r * trial.x / length, y = r * trial.y / length;
+        if (!branches.every(b => a === b || fansClear(trial, x, y, b, crowded))) continue;
+        const dx = x - trial.x, dy = y - trial.y;
+        for (const [j, n] of a.members.entries()) {
+          n.x = trial.members[j].x + dx;
+          n.y = trial.members[j].y + dy;
+        }
+        a.x = x;
+        a.y = y;
+        break search;
+      }
+    }
+  }
+}
+
+// Project descendants inherit the incoming ray. Inbox clusters keep their own orbit.
+function growBranch(root, childrenOf, clusterId, angle) {
+  const members = [root];
+  const rays = [angle];
+  root.clusterId = clusterId;
+  const signed = key => 2 * hashUnit(key) - 1;
+  for (let i = 0; i < members.length; i++) {
+    const parent = members[i];
+    const kids = childrenOf(parent);
+    const count = kids.length;
+    if (!count) continue;
+    const first = parent === root;
+    const aperture = first ? Math.min(3.10, 0.85 + count * 0.24) : Math.min(2.86, 0.75 + count * 0.22);
+    const spread = aperture * (0.86 + 0.165 * hashUnit('sp:' + parent.id));
+    const base = parent.r + (first ? 17 : 13) + Math.min(12, count);
+    const widths = kids.map(k => 1 + 0.45 * Math.sqrt(k.weight - 1));
+    const span = widths.reduce((a, b) => a + b, 0) - (widths[0] + widths[count - 1]) / 2;
+    let cursor = -widths[0] / 2;
+    for (const [j, child] of kids.entries()) {
+      const u = count === 1 ? 0 : (cursor + widths[j] / 2) / span - 0.5;
+      cursor += widths[j];
+      const jitter = count === 1 ? 0.24 : 0.12 * spread / count;
+      const ray = rays[i] + u * spread + jitter * signed('sub:' + child.id);
+      const stagger = count > 6 ? (j % 2 ? 1.09 : 0.93) : 1;
+      const dist = count <= 2 && child.weight === 1
+        ? parent.r + child.r + 11 + 5 * hashUnit('length:' + child.id)
+        : base * stagger * (1 + 0.165 * signed('dr:' + child.id));
+      child.x = parent.x + dist * Math.cos(ray);
+      child.y = parent.y + dist * Math.sin(ray);
+      child.clusterId = clusterId;
+      members.push(child);
+      rays.push(ray);
+    }
+    staggerSiblings(parent, kids, false);
+    for (const [j, child] of kids.entries()) {
+      rays[rays.length - count + j] = Math.atan2(child.y - parent.y, child.x - parent.x);
+    }
+  }
+  polishSeparation(members, (a, b) => a.r + b.r + 3.4, 24, root);
+  return members;
+}
+
+// Keep leaves on their chosen radius. Rotate only an obstructing leaf, testing
+// both its own spoke and the clearance of adjacent spokes before accepting.
+function clearLeafRays(members, byId, anchor) {
+  const links = [];
+  const parents = new Set();
+  for (const child of members) {
+    const parent = byId.get(child.parentId);
+    if (parent && child !== anchor) {
+      links.push({parent, child});
+      parents.add(parent);
+    }
+  }
+  function blocks(a, b, q) {
+    if (q === a || q === b) return false;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const x = q.x - a.x, y = q.y - a.y;
+    const dot = x * dx + y * dy;
+    const len2 = dx * dx + dy * dy;
+    if (dot <= 0 || dot >= len2) return false;
+    // Reserve room for curvature as well as the central disk.
+    const pad = q.r + Math.min(5, 0.0425 * Math.sqrt(len2));
+    return (x * dy - y * dx) ** 2 < pad * pad * len2;
+  }
+  for (const {parent,child} of links) {
+    if (parents.has(child) || (child.weight > 1 && parent === anchor)) continue;
+    const blocked = () => links.some(e => blocks(e.parent, e.child, child)) ||
+      members.some(q => blocks(parent, child, q));
+    if (!blocked()) continue;
+    const x = child.x, y = child.y;
+    const angle = Math.atan2(y - parent.y, x - parent.x);
+    const r = Math.hypot(x - parent.x, y - parent.y);
+    for (let i = 1; i <= 16; i++) {
+      const theta = angle + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * 0.055;
+      child.x = parent.x + r * Math.cos(theta);
+      child.y = parent.y + r * Math.sin(theta);
+      if (!members.some(n => n !== child &&
+          (n.x - child.x) ** 2 + (n.y - child.y) ** 2 < (n.r + child.r + 3.2) ** 2) &&
+          !blocked()) break;
+      child.x = x;
+      child.y = y;
     }
   }
 }
@@ -968,20 +1226,29 @@ function makeProjectGalaxy(hub, childrenOf, angle) {
   const innerLinks = leaves.map((child, index) => {
     const phase = FIRST_ANGLE + TAU * (index + 0.45 * hashUnit('angle:' + child.id)) / leaves.length;
     child.clusterId = hub.id;
-    child.restLength = hub.r + child.r + 14 + 10 * hashUnit('length:' + child.id);
+    const tier = hashUnit('tier:' + child.id);
+    const gap = leaves.length > 8
+      ? (tier < 0.34 ? 15 : tier < 0.70 ? 26 : 39) + 6 * hashUnit('lrad:' + child.id)
+      : 14 + 10 * hashUnit('length:' + child.id);
+    child.restLength = hub.r + child.r + gap;
     child.x = Math.cos(phase) * child.restLength;
     child.y = Math.sin(phase) * child.restLength;
     return { parent: hub, child };
   });
+  staggerSiblings(hub, leaves, true);
   relaxLocal(innerMembers, innerLinks, hub);
 
-  const branchStep = TAU / Math.max(1, parents.length);
+  const weights = parents.map(p => 1.35 + 0.62 * Math.sqrt(p.weight));
+  const unit = TAU / (weights.reduce((a, b) => a + b, 0) || 1);
+  let cursor = FIRST_ANGLE - (weights[0] || 0) * unit / 2;
   const branches = parents.map((parent, index) => {
-    const { members, links } = seedDescendants([parent], childrenOf, hub.id, false);
-    relaxLocal(members, links, parent);
+    const sector = weights[index] * unit;
+    const angle = cursor + sector * (0.5 + 0.26 * (hashUnit('ang:' + parent.id) - 0.5));
+    cursor += sector;
+    const members = growBranch(parent, childrenOf, hub.id, angle);
     return {
-      id: parent.id, parent, members, links, r: Math.max(parent.r + 6, memberRadius(members)),
-      angle: FIRST_ANGLE + index * branchStep, angularLimit: 0.48 * branchStep, x: 0, y: 0, vx: 0, vy: 0
+      id: parent.id, parent, members, r: Math.max(parent.r + 6, memberRadius(members)),
+      angle, angularLimit: 0.33 * sector, x: 0, y: 0, vx: 0, vy: 0
     };
   });
   const belt = { id: hub.id, r: memberRadius(innerMembers), x: 0, y: 0, vx: 0, vy: 0 };
@@ -989,17 +1256,27 @@ function makeProjectGalaxy(hub, childrenOf, angle) {
   separateSubGalaxies(branches, belt);
 
   const members = innerMembers.concat(branches.flatMap((branch) => branch.members));
-  const links = innerLinks.concat(branches.flatMap((branch) => branch.links));
-  polishProject(members, links, hub, branches);
-  polishSeparation(innerMembers, (a, b) => a.r + b.r + LOCAL_PADDING, 8, hub);
-  belt.r = memberRadius(innerMembers);
+  // Rotate each subtree as a rigid unit after territory packing. A second
+  // translation-only pass would change the incoming angle again.
   for (const branch of branches) {
     const { parent } = branch;
-    polishSeparation(branch.members, (a, b) => a.r + b.r + LOCAL_PADDING, 8, parent);
-    branch.r = Math.max(parent.r + 6, memberRadius(branch.members, parent.x, parent.y));
+    const delta = Math.atan2(parent.y, parent.x) - branch.angle;
+    const cos = Math.cos(delta), sin = Math.sin(delta);
+    for (const child of branch.members) {
+      const x = child.x - parent.x, y = child.y - parent.y;
+      child.x = parent.x + x * cos - y * sin;
+      child.y = parent.y + x * sin + y * cos;
+    }
   }
-  separateSubGalaxies(branches, belt);
-  for (const { parent } of branches) parent.restLength = Math.hypot(parent.x, parent.y);
+  const byId = new Map(members.map(n => [n.id, n]));
+  for (const branch of branches) clearLeafRays(branch.members, byId, branch.parent);
+  settleProjectFans(branches, belt);
+  clearLeafRays([...innerMembers, ...parents], byId, hub);
+  for (const child of members) {
+    if (child === hub || !child.parentId) continue;
+    const parent = byId.get(child.parentId);
+    if (parent) child.restLength = Math.hypot(child.x - parent.x, child.y - parent.y);
+  }
   return {
     id: hub.id, hub, members, branches, weight: hub.weight, angle,
     r: memberRadius(members), x: 0, y: 0, vx: 0, vy: 0
@@ -1176,12 +1453,20 @@ function computeLayout(topology, filtered, { inboxMode = 'belt', projectPosition
   const { visibleNodeIds, bridgeNodeIds, matchedNodeIds, weights, visiblePrimaryEdges, visibleLateralEdges } = filtered;
   const nodes = Object.create(null);
   for (const id of [...visibleNodeIds].sort()) {
-    const { path, kind, depth, isInbox, color, label, code, title, status, project, virtual, updatedAtMs, createdAtMs } =
+    const { path, kind, depth, isInbox, color, label, code, title, status, historical, project, virtual, updatedAtMs, createdAtMs } =
       topology.nodes[id];
     const weight = weights[id];
+    const { adType, frontmatter: fm } = topology.nodes[id];
+    const activity = lifecycle({ status, adType, reviewStatus: fm?.review_status,
+      handoffPending: fm?.handoff_pending === true || fm?.handoff_pending === 'true' });
     nodes[id] = {
+      activity: activity.current && kind === 'card' ? activity.group : null,
+      reviewStatus: String(fm?.review_status || '').trim().toLowerCase(),
+      adType: adType || '',
+      parentId: topology.nodes[id].parentId || null,
+      children: [...topology.nodes[id].children],
       id, path, x: 0, y: 0, r: computeNodeRadius({ kind, depth }, weight), weight, depth, kind,
-      bridge: bridgeNodeIds.has(id), matched: matchedNodeIds.has(id), isInbox, color, label, code, title, status,
+      bridge: bridgeNodeIds.has(id), matched: matchedNodeIds.has(id), isInbox, color, label, code, title, status, historical,
       project, virtual, updatedAtMs, createdAtMs, clusterId: null, restLength: null, vx: 0, vy: 0
     };
   }
@@ -1440,7 +1725,7 @@ function fitLocalCamera(layout, width, height) {
   const inset = LOCAL_FRAME_PADDING + (layout.kind === 'activity' ? 9 : 12);
   const horizontal = Math.max(1, width - inset * 2);
   const vertical = Math.max(1, height - inset * 2 - (layout.kind === 'activity' ? 0 : 28));
-  const zoom = Math.max(LOCAL_MIN_ZOOM, Math.min(anchored ? LOCAL_FOCUS_MAX_ZOOM : LOCAL_MAX_ZOOM,
+  const zoom = Math.max(LOCAL_MIN_ZOOM, Math.min(anchored || layout.kind === 'project' ? LOCAL_FOCUS_MAX_ZOOM : LOCAL_MAX_ZOOM,
     horizontal / Math.max(30, (maxX - minX) * (anchored ? 1.2 : 1)),
     vertical / Math.max(30, (maxY - minY) * (anchored ? 1.2 : 1))));
   return { x, y: y + (layout.kind === 'activity' ? 0 : 10 / zoom), zoom };
@@ -1621,7 +1906,7 @@ function interpolateLayouts(prevLayout, nextLayout, t) {
 
 module.exports = {
   PROJECT_GALAXY_PALETTE, DASHBOARD_COLOR, INBOX_COLOR, INBOX_FILTER_KEY,
-  parseTimestampMs, extractCodeFromPath, isExcludedGraphFile, classifyNode, formatShortLabel, compareCodes,
+  parseTimestampMs, extractCodeFromPath, historyKind, historyOptions, hiddenByHistory, graphSearch, isExcludedGraphFile, classifyNode, formatShortLabel, compareCodes,
   resolveProjectColorMap, buildGraphTopology, computeNodeRadius, computeEdgeWidth, applyTimeFilter, computeLayout,
   resolveGraphNode, buildLocalScene, computeLocalLayout, fitLocalCamera, formatLocalLabel,
   LOCAL_CONTEXT_ALPHA, LOCAL_MIN_ZOOM, LOCAL_FRAME_PADDING, interpolateLayouts, rotateBeltPosition, stepLivePhysics

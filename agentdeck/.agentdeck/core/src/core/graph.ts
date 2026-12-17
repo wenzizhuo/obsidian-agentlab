@@ -1,7 +1,21 @@
+import { cardKind, type CardKind } from "./status-contract.js";
+import { parse as parseYaml } from "yaml";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { deckLabels, type DeckLabels } from "./i18n.js";
+
+export const HUB_GOAL_START = "<!-- ad:hub-goal -->";
+export const HUB_GOAL_END = "<!-- /ad:hub-goal -->";
+export const HUB_CHILDREN_START = "<!-- ad:hub-children -->";
+export const HUB_CHILDREN_END = "<!-- /ad:hub-children -->";
+export const HUB_NOTES_START = "<!-- ad:hub-notes -->";
+export const HUB_NOTES_END = "<!-- /ad:hub-notes -->";
+export const HUB_BREADCRUMB_START = "<!-- ad:hub-breadcrumb -->";
+export const HUB_BREADCRUMB_END = "<!-- /ad:hub-breadcrumb -->";
+
+const HUB_HEADER_START = "<!-- ad:hub-header -->";
+const HUB_HEADER_END = "<!-- /ad:hub-header -->";
 
 export const HUB_STATS_START = "<!-- ad:hub-stats -->";
 export const HUB_STATS_END = "<!-- /ad:hub-stats -->";
@@ -16,7 +30,6 @@ export interface ProjectHubInitInfo {
   initializedAt?: string;
   goal?: string;
   notes?: string;
-  numberingPrefix?: string;
 }
 
 export interface UpsertProjectHubOptions {
@@ -95,6 +108,11 @@ export interface AgentDeckGraphPresetBundle {
 
 export interface ProjectHubCard {
   code?: string;
+  taskId?: string;
+  adType?: CardKind;
+  parent?: string;
+  aliases?: string[];
+  legacyPaths?: string[];
   title: string;
   project?: string;
   status: string;
@@ -439,45 +457,47 @@ export function ensureGraphConfig(
   return { updated: false, path: graphPath, presetPath: preset.path, reason: "preserved" };
 }
 
-function isAlert(card: ProjectHubCard): boolean {
-  return (
-    ["blocked", "failed", "orphaned", "needs_reassignment"].includes(card.status) ||
-    card.reviewStatus === "failed"
-  );
+function hubBlock(markdown: string, start: string, end: string): string | undefined {
+  const lineMarker = (marker: string) => new RegExp("^" + marker + "(?=\\r?$)", "m");
+  const notesStart = start === HUB_NOTES_START ? -1 : markdown.search(lineMarker(HUB_NOTES_START));
+  const managed = notesStart < 0 ? markdown : markdown.slice(0, notesStart);
+  const first = managed.search(lineMarker(start));
+  if (first < 0) return undefined;
+  const from = first + start.length;
+  const last = managed.slice(from).search(lineMarker(end));
+  return last < 0 ? undefined : managed.slice(from, from + last);
 }
 
-function isActive(card: ProjectHubCard): boolean {
-  return ["in_progress", "running"].includes(card.status);
+function block(start: string, end: string, content: string): string {
+  return [start, content.trimEnd(), end].join("\n");
 }
 
-function isNeedsHuman(card: ProjectHubCard): boolean {
-  if (card.status === "closed" || card.status === "cancelled") return false;
-  return (
-    isAlert(card) ||
-    card.stagedCommandsCount > 0 ||
-    card.hasPendingCommands ||
-    card.handoffPending ||
-    (card.status === "completed" && card.reviewStatus === "pending")
-  );
+export function replaceHubBlock(markdown: string, start: string, end: string, content: string): string {
+  const previous = hubBlock(markdown, start, end);
+  return previous === undefined ? markdown : markdown.replace(start + previous + end, () => block(start, end, content));
 }
 
-function urgencyRank(card: ProjectHubCard): number {
-  if (isAlert(card)) return 1;
-  if (isActive(card)) return 2;
-  if (card.status === "completed") return 3;
-  if (card.status === "open" || card.status === "queued") return 4;
-  if (card.status === "async") return 5;
-  if (card.status === "deferred" || card.status === "paused") return 6;
-  return 7;
+export function hubLabel(labels: DeckLabels, key: string, en: string, zh: string): string {
+  return (labels.projectHub as Record<string, string>)[key] ?? (labels === deckLabels.en ? en : zh);
 }
 
-function replaceBlock(markdown: string, startTag: string, endTag: string, innerContent: string): string {
-  const startIdx = markdown.indexOf(startTag);
-  const endIdx = markdown.indexOf(endTag);
-  if (startIdx < 0 || endIdx < 0 || endIdx < startIdx) return markdown;
-  const before = markdown.slice(0, startIdx + startTag.length);
-  const after = markdown.slice(endIdx);
-  return `${before}\n${innerContent.trimEnd()}\n${after}`;
+export function subHubStatusLabel(labels: DeckLabels, status: string): string {
+  return status === "archived"
+    ? hubLabel(labels, "archivedStatus", "Archived", "已归档")
+    : hubLabel(labels, "activeStatus", "Active", "有效");
+}
+
+function referenceKey(value: string): string {
+  return normalizeSlashes(value.trim().replace(/^\[\[|\]\]$/g, "").split(/[|#]/, 1)[0]!)
+    .replace(/^\.\//, "").replace(/\.md$/i, "").toLowerCase();
+}
+
+export function coordinatorParent(cards: ProjectHubCard[], reference: string | undefined): ProjectHubCard | undefined {
+  if (!reference) return undefined;
+  const key = referenceKey(reference);
+  return cards.find(card => [
+    card.code, card.taskId, card.relativePath, basename(card.relativePath), ...(card.aliases ?? []), ...(card.legacyPaths ?? []),
+  ].some(value => value && referenceKey(value) === key));
 }
 
 export function resolveProjectHubPath(
@@ -505,67 +525,108 @@ export function resolveProjectHubPath(
   return { fullPath, relativePath };
 }
 
-function formatCardBullet(card: ProjectHubCard, labels: DeckLabels): string {
-  const statusMap = labels.statusLabels as Record<string, string>;
-  const badge = statusMap[card.status] ?? card.status;
+const numberedHubCode = /^[^-]+-([a-z][a-z0-9]*(?:\.(?:0|[1-9]\d*))+)$/i;
+
+export function hubDisplayTitle(code: string | undefined, title: string): string {
+  const label = title.replace(/\r?\n/g, " ").trim();
+  const shortCode = numberedHubCode.exec(code ?? "")?.[1];
+  if (!shortCode || !label.toLowerCase().startsWith(shortCode.toLowerCase())) return label;
+  const suffix = label.slice(shortCode.length);
+  if (!/^[\s·:：–—-]/u.test(suffix)) return label;
+  return suffix.replace(/^[\s·:：–—-]+/u, "") || label;
+}
+
+function hubLink(card: ProjectHubCard, includeCode = false): string {
   const target = normalizeSlashes(card.relativePath).replace(/\.md$/i, "");
-  const display = (card.code ? `${card.code} · ${card.title}` : card.title)
-    .replaceAll("|", "｜")
-    .replaceAll("[", "（")
-    .replaceAll("]", "）");
-  return `- \`${badge}\` [[${target}|${display}]]`;
+  const title = hubDisplayTitle(card.code, card.title);
+  const display = (includeCode && card.code ? card.code + " · " + title : title)
+    .replaceAll("|", "｜").replaceAll("[", "（").replaceAll("]", "）");
+  return '[[' + target + '|' + display + ']]';
 }
 
-function renderHubStatsBlock(projCards: ProjectHubCard[], labels: DeckLabels): string {
-  const hub = labels.projectHub;
-  const activeCount = projCards.filter(isActive).length;
-  const humanCount = projCards.filter(isNeedsHuman).length;
-  const asyncCount = projCards.filter((c) => c.status === "async").length;
-  const closedCount = projCards.filter((c) => c.status === "closed").length;
+function renderHubChildren(cards: ProjectHubCard[], labels: DeckLabels): string {
+  const numbered = (code?: string) => /^[^-]+-(?:[a-z][a-z0-9]*(?:\.\d+)+|\d+)$/i.test(code ?? "");
+  const children = [...cards].sort((a, b) => {
+    const aNumbered = numbered(a.code);
+    const bNumbered = numbered(b.code);
+    if (aNumbered !== bNumbered) return aNumbered ? -1 : 1;
+    return (a.code ?? "").localeCompare(b.code ?? "", "en", { numeric: true });
+  });
+  const rows = children.map((card) => {
+    const coordinator = card.adType === "sub_hub";
+    const type = coordinator ? labels.projectHub.coordinatorRole : labels.projectHub.taskRole;
+    const role = hubRole(type, coordinator ? "coordinator" : "task");
+    const code = card.code ? '<span class="ad-code">' + escapeHtml(card.code) + '</span> ' : "";
+    return "- " + role + " " + code + hubLink(card);
+  });
+  return ["## " + labels.projectHub.childrenHeading, "", ...rows].join("\n");
+}
 
+function hubRole(label: string, kind: "coordinator" | "task"): string {
+  return '<span class="ad-hub-role ad-hub-role-' + kind + '">' + escapeHtml(label) + '</span>';
+}
+
+function hubHeader(title: string, labels: DeckLabels, code?: string, initInfo?: ProjectHubInitInfo): string {
+  const role = hubRole(code ? labels.projectHub.coordinatorRole : labels.projectHub.projectRole, "coordinator");
+  const name = '<span class="ad-title">' + escapeHtml(hubDisplayTitle(code, title)) + '</span>';
+  if (code) {
+    return '<div class="ad-header"><span class="ad-code">' + escapeHtml(code) + '</span> ' + name + ' ' + role + '</div>';
+  }
+  const hub = labels.projectHub;
+  const entries = [
+    [hub.codeLabel, initInfo?.projectCode],
+    [hub.workspaceLabel, initInfo?.workspace],
+    [hub.initializedLabel, initInfo?.initializedAt],
+  ];
+  const pills = entries.flatMap(([label, value]) => label && value
+    ? ['<span><b>' + escapeHtml(label) + '</b> ' + escapeHtml(value) + '</span>'] : []);
+  return '<div class="ad-header">' + role + ' ' + name + '</div>' +
+    (pills.length ? '\n<div class="ad-meta">' + pills.join("") + '</div>' : "");
+}
+
+export function renderHubBreadcrumb(links: string): string {
+  // Keep links in the native Markdown paragraph. Obsidian renders HTML span contents verbatim.
+  return '<span class="ad-hub-breadcrumb"></span>' + links;
+}
+
+export function renderHubGoal(goal: string | undefined, labels: DeckLabels): string {
+  const title = "> [!ad-goal] " + labels.projectHub.positioningHeading;
+  if (!goal?.trim()) return title;
+  return [title, ">", ...goal.trimEnd().split(/\r?\n/).map(line => line ? "> " + line : ">")].join("\n");
+}
+
+export function renderHubNotes(notes: string | undefined, labels: DeckLabels): string {
+  const marker = notes?.trim() ? "ad-hub-notes-heading" : "ad-hub-notes-heading ad-hub-notes-empty";
+  return ['## <span class="' + marker + '">' + labels.projectHub.conclusionsHeading + '</span>', "", notes ?? ""].join("\n");
+}
+
+export function subHubBreadcrumb(card: ProjectHubCard, projectCards: ProjectHubCard[], rootPath: string, labels: DeckLabels): string {
+  const rootLink = hubLink({ ...card, relativePath: rootPath, title: card.project ?? "", code: undefined });
+  const ancestors: string[] = [];
+  const seen = new Set([card.relativePath]);
+  let parent = coordinatorParent(projectCards, card.parent);
+  while (parent && parent.adType !== "project_hub" && !seen.has(parent.relativePath)) {
+    seen.add(parent.relativePath);
+    ancestors.unshift(hubLink(parent, true));
+    parent = coordinatorParent(projectCards, parent.parent);
+  }
+  return [`← [[${labels.dashboard.replace(/\.md$/i, "")}|${labels.projectHub.backToDashboard}]]`, rootLink, ...ancestors].join(" → ");
+}
+
+export function renderSubHubMarkdown(
+  frontmatter: string, card: ProjectHubCard, projectCards: ProjectHubCard[], labels: DeckLabels,
+  goal?: string, notes?: string,
+): string {
+  const { relativePath: rootPath } = resolveProjectHubPath(".", card.project!, projectCards, labels);
   return [
-    '<div class="ad-hub-strip">',
-    `  <span class="ad-stat-pill ad-stat-active"><b>${hub.active}</b> ${activeCount}</span>`,
-    `  <span class="ad-stat-pill ad-stat-human"><b>${hub.human}</b> ${humanCount}</span>`,
-    `  <span class="ad-stat-pill ad-stat-async"><b>${hub.async}</b> ${asyncCount}</span>`,
-    `  <span class="ad-stat-pill ad-stat-done"><b>${hub.closed}</b> ${closedCount}</span>`,
-    `  <span class="ad-stat-pill"><b>${hub.total}</b> ${projCards.length}</span>`,
-    "</div>",
-  ].join("\n");
-}
-
-function renderHubCardsBlock(projCards: ProjectHubCard[], labels: DeckLabels): string {
-  const hub = labels.projectHub;
-  const openCards = projCards
-    .filter((c) => c.status !== "closed")
-    .sort((a, b) => {
-      const rankDiff = urgencyRank(a) - urgencyRank(b);
-      if (rankDiff !== 0) return rankDiff;
-      return b.updatedMs - a.updatedMs;
-    });
-
-  const closedCards = projCards
-    .filter((c) => c.status === "closed")
-    .sort((a, b) => b.updatedMs - a.updatedMs);
-
-  const lines: string[] = [`## ${hub.activeHeading}`, ""];
-  if (openCards.length === 0) {
-    lines.push(`> ${hub.emptyActive}`);
-  } else {
-    for (const card of openCards) {
-      lines.push(formatCardBullet(card, labels));
-    }
-  }
-
-  if (closedCards.length > 0) {
-    const archiveTitle = hub.archiveHeading.replace("{count}", String(closedCards.length));
-    lines.push("", `> [!ad-hub-archive]- ${archiveTitle}`);
-    for (const card of closedCards) {
-      lines.push(`> ${formatCardBullet(card, labels)}`);
-    }
-  }
-
-  return lines.join("\n");
+    frontmatter.trimEnd(),
+    block(HUB_BREADCRUMB_START, HUB_BREADCRUMB_END, renderHubBreadcrumb(subHubBreadcrumb(card, projectCards, rootPath, labels))),
+    block(HUB_HEADER_START, HUB_HEADER_END, hubHeader(card.title, labels, card.code)),
+    block(HUB_GOAL_START, HUB_GOAL_END, renderHubGoal(goal, labels)),
+    block(HUB_CHILDREN_START, HUB_CHILDREN_END, renderHubChildren([], labels)),
+    block(HUB_NOTES_START, HUB_NOTES_END, renderHubNotes(notes, labels)),
+    "",
+  ].join("\n\n");
 }
 
 function buildHubBreadcrumb(labels: DeckLabels): string {
@@ -577,34 +638,50 @@ function buildHubBreadcrumb(labels: DeckLabels): string {
   return `← [[${dashboardBase}|${labels.projectHub.backToDashboard}]] · <a class="internal-link" data-href="${baseHref}" href="${baseHref}">${ledgerText}</a>`;
 }
 
-function renderHubInitBlock(initInfo: ProjectHubInitInfo | undefined, labels: DeckLabels): string {
+function legacyHubGoal(previous: string, labels: DeckLabels, projectRoot: boolean): { goal: string; history: string[] } {
   const hub = labels.projectHub;
-  const lines: string[] = [`## ${hub.initHeading}`, ""];
-  const metaLines: string[] = [];
-  if (initInfo?.projectCode) {
-    const prefix = (initInfo.numberingPrefix || "ad").trim().toLowerCase();
-    const sample = `${prefix}-${initInfo.projectCode}.1`;
-    const hint = hub.codeHint.replace("{sample}", `\`${sample}\``);
-    metaLines.push(`- **${hub.codeLabel}**：\`${initInfo.projectCode}\`${hint}`);
-  }
-  if (initInfo?.workspace) {
-    metaLines.push(`- **${hub.workspaceLabel}**：\`${initInfo.workspace}\``);
-  }
-  if (initInfo?.initializedAt) {
-    metaLines.push(`- **${hub.initializedLabel}**：${initInfo.initializedAt}`);
-  }
-  if (initInfo?.goal) {
-    metaLines.push(`- **${hub.goalLabel}**：${initInfo.goal}`);
-  }
-  if (initInfo?.notes) {
-    metaLines.push(`- **${hub.notesLabel}**：${initInfo.notes}`);
-  }
-  if (metaLines.length === 0) {
-    lines.push(`> ${hub.emptyPlaceholder}`);
+  const lines = previous.trim().split(/\r?\n/);
+  if (lines[0] === "## " + hub.positioningHeading || lines[0] === "## " + hub.initHeading) lines.shift();
+  const history: string[] = [];
+  const goal = lines.flatMap(line => {
+    if (!projectRoot) return [line];
+    if ([hub.codeLabel, hub.workspaceLabel, hub.initializedLabel].some(label =>
+      line.startsWith("- **" + label + "**"))) return [];
+    if (line === "> " + hub.emptyPlaceholder) return [];
+    const goalPrefix = "- **" + hub.goalLabel + "**";
+    if (line.startsWith(goalPrefix)) return [line.slice(goalPrefix.length).replace(/^\s*[:：]\s*/, "")];
+    if (line.startsWith("- **" + hub.notesLabel + "**")) {
+      history.push(line);
+      return [];
+    }
+    return [line];
+  }).join("\n").trim();
+  return { goal, history };
+}
+
+function upsertHubChrome(markdown: string, breadcrumb: string, header: string, labels: DeckLabels): string {
+  const breadcrumbBlock = block(HUB_BREADCRUMB_START, HUB_BREADCRUMB_END, renderHubBreadcrumb(breadcrumb));
+  const headerBlock = block(HUB_HEADER_START, HUB_HEADER_END, header);
+  const notes = markdown.indexOf(HUB_NOTES_START);
+  let managed = notes < 0 ? markdown : markdown.slice(0, notes);
+  const suffix = notes < 0 ? "" : markdown.slice(notes);
+  if (hubBlock(managed, HUB_BREADCRUMB_START, HUB_BREADCRUMB_END) === undefined) {
+    const dashboard = labels.dashboard.replace(/\.md$/i, "");
+    const legacyLine = managed.split(/\r?\n/).find(line => line.startsWith('← [[' + dashboard + '|'));
+    const frontmatter = /^(\uFEFF?---\r?\n[\s\S]*?\r?\n---)(?=\r?\n|$)/.exec(managed)?.[0];
+    if (legacyLine) managed = managed.replace(legacyLine, () => breadcrumbBlock);
+    else if (frontmatter) managed = frontmatter + "\n\n" + breadcrumbBlock + managed.slice(frontmatter.length);
+    else managed = breadcrumbBlock + "\n\n" + managed;
   } else {
-    lines.push(...metaLines);
+    managed = replaceHubBlock(managed, HUB_BREADCRUMB_START, HUB_BREADCRUMB_END, renderHubBreadcrumb(breadcrumb));
   }
-  return lines.join("\n");
+  if (hubBlock(managed, HUB_HEADER_START, HUB_HEADER_END) !== undefined) {
+    return replaceHubBlock(managed, HUB_HEADER_START, HUB_HEADER_END, header) + suffix;
+  }
+  const crumbEnd = managed.indexOf(HUB_BREADCRUMB_END) + HUB_BREADCRUMB_END.length;
+  const following = managed.slice(crumbEnd);
+  const body = following.replace(/^(?:\r?\n)+# [^\r\n]+(?=\r?\n|$)/, "").trimStart();
+  return managed.slice(0, crumbEnd) + "\n\n" + headerBlock + "\n\n" + body + suffix;
 }
 
 function upsertHubFrontmatterFields(markdown: string, initInfo?: ProjectHubInitInfo): string {
@@ -626,120 +703,96 @@ function upsertHubFrontmatterFields(markdown: string, initInfo?: ProjectHubInitI
 }
 
 function buildInitialHubMarkdown(
-  projectName: string,
-  statsBlock: string,
-  cardsBlock: string,
-  labels: DeckLabels,
-  initInfo?: ProjectHubInitInfo,
+  projectName: string, children: ProjectHubCard[], labels: DeckLabels, initInfo?: ProjectHubInitInfo,
 ): string {
-  const yamlProject = JSON.stringify(projectName);
-  const fmLines = [
-    "---",
-    "cssclasses:",
-    "  - ad-project-hub",
-    "ad_type: project_hub",
-    `project: ${yamlProject}`,
-  ];
-  if (initInfo?.projectCode) fmLines.push(`project_code: ${JSON.stringify(initInfo.projectCode)}`);
-  if (initInfo?.workspace) fmLines.push(`workspace: ${JSON.stringify(initInfo.workspace)}`);
-  if (initInfo?.initializedAt) fmLines.push(`initialized_at: ${JSON.stringify(initInfo.initializedAt)}`);
-  fmLines.push("---");
-
-  const sections = [
-    ...fmLines,
+  const frontmatter = ["---", "cssclasses:", "  - ad-project-hub", "ad_type: project_hub", "project: " + JSON.stringify(projectName), "---"].join("\n");
+  return [
+    upsertHubFrontmatterFields(frontmatter, initInfo),
+    block(HUB_BREADCRUMB_START, HUB_BREADCRUMB_END, renderHubBreadcrumb(buildHubBreadcrumb(labels))),
+    block(HUB_HEADER_START, HUB_HEADER_END, hubHeader(projectName, labels, undefined, initInfo)),
+    block(HUB_INIT_START, HUB_INIT_END, renderHubGoal(initInfo?.goal, labels)),
+    block(HUB_CHILDREN_START, HUB_CHILDREN_END, renderHubChildren(children, labels)),
+    block(HUB_NOTES_START, HUB_NOTES_END, renderHubNotes(initInfo?.notes, labels)),
     "",
-    buildHubBreadcrumb(labels),
-    "",
-    `# ${projectName}`,
-    "",
-    HUB_STATS_START,
-    statsBlock,
-    HUB_STATS_END,
-    "",
-  ];
-  if (initInfo) {
-    sections.push(HUB_INIT_START, renderHubInitBlock(initInfo, labels), HUB_INIT_END, "");
-  }
-  sections.push(HUB_CARDS_START, cardsBlock, HUB_CARDS_END, "");
-  return sections.join("\n");
+  ].join("\n\n");
 }
 
-/**
- * Create or update a single Project Hub note (`项目/<Project>/<Project>.md` or `Projects/<Project>/<Project>.md`),
- * optionally recording project initialization metadata (`project_code`, `workspace`, `goal`, `notes`).
- */
 export function upsertProjectHub(options: UpsertProjectHubOptions): UpsertProjectHubResult {
   const { obsidianDir, projectName, cards, labels, initInfo, onBeforeWrite } = options;
   const { fullPath, relativePath } = resolveProjectHubPath(obsidianDir, projectName, cards, labels);
-  const statsBlock = renderHubStatsBlock(cards, labels);
-  const cardsBlock = renderHubCardsBlock(cards, labels);
-  const existed = existsSync(fullPath);
-
-  let original = "";
-  let nextContent: string;
-  if (existed) {
-    original = readFileSync(fullPath, "utf8");
-    const hasMarkers =
-      original.includes(HUB_STATS_START) &&
-      original.includes(HUB_STATS_END) &&
-      original.includes(HUB_CARDS_START) &&
-      original.includes(HUB_CARDS_END);
-    if (!hasMarkers) {
+  const children = cards.filter(card => card.adType !== "project_hub" && !card.parent?.trim());
+  const exists = existsSync(fullPath);
+  const original = exists ? readFileSync(fullPath, "utf8") : "";
+  let next = original;
+  if (!exists) {
+    next = buildInitialHubMarkdown(projectName, children, labels, initInfo);
+  } else {
+    const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/.exec(original);
+    const fm = match ? parseYaml(match[1]!) : {};
+    const legacy = hubBlock(original, HUB_CARDS_START, HUB_CARDS_END);
+    if (cardKind(fm?.ad_type) !== "project_hub" && legacy === undefined) {
       return { fullPath, relativePath, created: false, updated: false };
     }
-    nextContent = upgradeLegacyBaseBreadcrumb(original, labels);
-    nextContent = upsertHubFrontmatterFields(nextContent, initInfo);
-    nextContent = replaceBlock(nextContent, HUB_STATS_START, HUB_STATS_END, statsBlock);
-    if (initInfo) {
-      const initBlock = renderHubInitBlock(initInfo, labels);
-      if (nextContent.includes(HUB_INIT_START) && nextContent.includes(HUB_INIT_END)) {
-        nextContent = replaceBlock(nextContent, HUB_INIT_START, HUB_INIT_END, initBlock);
-      } else {
-        nextContent = nextContent.replace(
-          HUB_STATS_END,
-          `${HUB_STATS_END}\n\n${HUB_INIT_START}\n${initBlock}\n${HUB_INIT_END}`,
-        );
+
+    const meta = {
+      projectCode: initInfo?.projectCode ?? fm?.project_code,
+      workspace: initInfo?.workspace ?? fm?.workspace,
+      initializedAt: initInfo?.initializedAt ?? fm?.initialized_at,
+    };
+    next = upsertHubChrome(next, buildHubBreadcrumb(labels), hubHeader(projectName, labels, undefined, meta), labels);
+    const oldStats = hubBlock(next, HUB_STATS_START, HUB_STATS_END);
+    if (oldStats !== undefined) next = next.replace(HUB_STATS_START + oldStats + HUB_STATS_END, "");
+    if (legacy !== undefined) {
+      next = next.replace(HUB_CARDS_START + legacy + HUB_CARDS_END,
+        () => block(HUB_CHILDREN_START, HUB_CHILDREN_END, renderHubChildren(children, labels)));
+    }
+    const previous = hubBlock(next, HUB_INIT_START, HUB_INIT_END);
+    if (previous === undefined) {
+      const initBlock = block(HUB_INIT_START, HUB_INIT_END, renderHubGoal(initInfo?.goal, labels));
+      const childrenIndex = next.indexOf(HUB_CHILDREN_START);
+      next = childrenIndex < 0 ? next.trimEnd() + "\n\n" + initBlock + "\n"
+        : next.slice(0, childrenIndex) + initBlock + "\n\n" + next.slice(childrenIndex);
+    } else if (initInfo?.goal !== undefined || !previous.trimStart().startsWith("> [!ad-goal]")) {
+      const migrated = legacyHubGoal(previous, labels, true);
+      next = replaceHubBlock(next, HUB_INIT_START, HUB_INIT_END, renderHubGoal(initInfo?.goal ?? migrated.goal, labels));
+      if (migrated.history.length) {
+        const history = "\n\n<!-- ad:hub-initialization-history\n" +
+          migrated.history.join("\n").replaceAll("-->", "--&gt;") + "\n-->";
+        next = next.replace(HUB_INIT_END, () => HUB_INIT_END + history);
       }
     }
-    nextContent = replaceBlock(nextContent, HUB_CARDS_START, HUB_CARDS_END, cardsBlock);
-  } else {
-    nextContent = buildInitialHubMarkdown(projectName, statsBlock, cardsBlock, labels, initInfo);
+    next = upsertHubFrontmatterFields(next, initInfo);
+    if (hubBlock(next, HUB_CHILDREN_START, HUB_CHILDREN_END) === undefined) {
+      next = next.trimEnd() + "\n\n" + block(HUB_CHILDREN_START, HUB_CHILDREN_END, renderHubChildren(children, labels)) + "\n";
+    } else {
+      next = replaceHubBlock(next, HUB_CHILDREN_START, HUB_CHILDREN_END, renderHubChildren(children, labels));
+    }
+    if (hubBlock(next, HUB_NOTES_START, HUB_NOTES_END) === undefined) {
+      next = next.trimEnd() + "\n\n" + block(HUB_NOTES_START, HUB_NOTES_END, renderHubNotes(initInfo?.notes, labels)) + "\n";
+    } else if (initInfo?.notes !== undefined) {
+      next = replaceHubBlock(next, HUB_NOTES_START, HUB_NOTES_END, renderHubNotes(initInfo.notes, labels));
+    }
   }
-
-  if (nextContent !== original) {
-    onBeforeWrite?.(fullPath, nextContent);
-    atomicWrite(fullPath, nextContent);
-    return { fullPath, relativePath, created: !existed, updated: true };
+  if (next !== original) {
+    onBeforeWrite?.(fullPath, next);
+    atomicWrite(fullPath, next);
   }
-  return { fullPath, relativePath, created: false, updated: false };
+  return { fullPath, relativePath, created: !exists, updated: next !== original };
 }
 
-/**
- * Upgrade legacy `[[任务索引.base#...]]` / `[[Tasks.base#...]]` hub breadcrumbs
- * to non-graph HTML internal links so `.base` stops creating a false center hub.
- */
-function upgradeLegacyBaseBreadcrumb(markdown: string, labels: DeckLabels): string {
-  const dashboardBase = labels.dashboard.replace(/\.md$/i, "");
-  const legacy = `← [[${dashboardBase}|${labels.projectHub.backToDashboard}]] · [[${labels.base}#${labels.workbench.byProject}|${labels.projectHub.projectLedger}]]`;
-  if (!markdown.includes(legacy)) return markdown;
-  return markdown.replace(legacy, buildHubBreadcrumb(labels));
-}
-
-/**
- * Create or incrementally refresh one lightweight Project Hub note per active project
- * (`项目/<Project>/<Project>.md` or `Projects/<Project>/<Project>.md`).
- * - Deliberately omits `task_id` and `status` so it never pollutes Tasks.base or Deck Office.
- * - Preserves any user-authored notes outside the `<!-- ad:hub-* -->` markers.
- */
+/** Refresh project roots and sub-hub directories from the same card snapshot. */
 export function syncProjectHubs(
   obsidianDir: string,
   cards: ProjectHubCard[],
   labels: DeckLabels,
   onBeforeWrite?: (filePath: string, nextContent: string) => void,
+  onlyProjects?: ReadonlySet<string>,
+  createForExecutionOnly = true,
+  migrateLegacyHubs = true,
 ): SyncProjectHubsResult {
   const byProject = new Map<string, ProjectHubCard[]>();
   for (const card of cards) {
-    if (!card.project || card.status === "cancelled") continue;
+    if (!card.project) continue;
     const list = byProject.get(card.project) ?? [];
     list.push(card);
     byProject.set(card.project, list);
@@ -747,45 +800,47 @@ export function syncProjectHubs(
 
   const updatedPaths: string[] = [];
   const hubTargets = new Map<string, string>();
-
-  for (const [projectName, projCards] of byProject.entries()) {
-    const { fullPath, relativePath } = resolveProjectHubPath(obsidianDir, projectName, projCards, labels);
+  for (const [projectName, projectCards] of byProject) {
+    const { fullPath, relativePath } = resolveProjectHubPath(obsidianDir, projectName, projectCards, labels);
+    if (!createForExecutionOnly && !existsSync(fullPath) && !projectCards.some(card => card.adType === "sub_hub")) continue;
     hubTargets.set(projectName, relativePath.replace(/\.md$/i, ""));
+    if (onlyProjects && !onlyProjects.has(projectName)) continue;
+    // Initial migration is explicit. A background task edit can update an already migrated hub.
+    if (!migrateLegacyHubs && existsSync(fullPath) &&
+        hubBlock(readFileSync(fullPath, "utf8"), HUB_HEADER_START, HUB_HEADER_END) === undefined) continue;
+    const result = upsertProjectHub({ obsidianDir, projectName, cards: projectCards, labels, onBeforeWrite });
+    if (result.updated) updatedPaths.push(result.fullPath);
 
-    const statsBlock = renderHubStatsBlock(projCards, labels);
-    const cardsBlock = renderHubCardsBlock(projCards, labels);
-
-    let nextContent: string;
-    let original = "";
-    if (existsSync(fullPath)) {
-      original = readFileSync(fullPath, "utf8");
-      const hasMarkers =
-        original.includes(HUB_STATS_START) &&
-        original.includes(HUB_STATS_END) &&
-        original.includes(HUB_CARDS_START) &&
-        original.includes(HUB_CARDS_END);
-      if (hasMarkers) {
-        nextContent = upgradeLegacyBaseBreadcrumb(original, labels);
-        nextContent = replaceBlock(nextContent, HUB_STATS_START, HUB_STATS_END, statsBlock);
-        nextContent = replaceBlock(nextContent, HUB_CARDS_START, HUB_CARDS_END, cardsBlock);
-      } else {
-        // Respect a user-owned file that happens to share the name without our markers.
-        continue;
-      }
-    } else {
-      nextContent = buildInitialHubMarkdown(projectName, statsBlock, cardsBlock, labels);
+    const childrenByHub = new Map<ProjectHubCard, ProjectHubCard[]>();
+    for (const card of projectCards) {
+      const parent = coordinatorParent(projectCards, card.parent);
+      if (parent?.adType !== "sub_hub" || parent === card || card.adType === "project_hub") continue;
+      const children = childrenByHub.get(parent) ?? [];
+      children.push(card);
+      childrenByHub.set(parent, children);
     }
-
-    if (nextContent !== original) {
-      onBeforeWrite?.(fullPath, nextContent);
-      atomicWrite(fullPath, nextContent);
-      updatedPaths.push(fullPath);
+    for (const card of projectCards) {
+      if (card.adType !== "sub_hub") continue;
+      const path = join(obsidianDir, card.relativePath);
+      const original = readFileSync(path, "utf8");
+      const directory = renderHubChildren(childrenByHub.get(card) ?? [], labels);
+      let next = replaceHubBlock(original, HUB_CHILDREN_START, HUB_CHILDREN_END, directory);
+      if (hubBlock(next, HUB_CHILDREN_START, HUB_CHILDREN_END) === undefined) {
+        const childrenBlock = block(HUB_CHILDREN_START, HUB_CHILDREN_END, directory);
+        const notesIndex = next.indexOf(HUB_NOTES_START);
+        next = notesIndex < 0 ? next.trimEnd() + "\n\n" + childrenBlock + "\n"
+          : next.slice(0, notesIndex) + childrenBlock + "\n\n" + next.slice(notesIndex);
+      }
+      next = upsertHubChrome(next, subHubBreadcrumb(card, projectCards, relativePath, labels), hubHeader(card.title, labels, card.code), labels);
+      const previousGoal = hubBlock(next, HUB_GOAL_START, HUB_GOAL_END);
+      if (previousGoal !== undefined && !previousGoal.trimStart().startsWith("> [!ad-goal]")) {
+        next = replaceHubBlock(next, HUB_GOAL_START, HUB_GOAL_END, renderHubGoal(legacyHubGoal(previousGoal, labels, false).goal, labels));
+      }
+      if (next === original) continue;
+      onBeforeWrite?.(path, next);
+      atomicWrite(path, next);
+      updatedPaths.push(path);
     }
   }
-
-  return {
-    updatedCount: updatedPaths.length,
-    updatedPaths,
-    hubTargets,
-  };
+  return { updatedCount: updatedPaths.length, updatedPaths, hubTargets };
 }

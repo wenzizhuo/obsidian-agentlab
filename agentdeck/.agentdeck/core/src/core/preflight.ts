@@ -1,3 +1,5 @@
+import { coordinatorExecutionError, findVaultCard } from "./card-policy.js";
+import { taskVault } from "./task-codes.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -10,6 +12,7 @@ import { normalizeScope } from "./scope.js";
 import { isGitWorktree } from "./worktrees.js";
 
 export type PreflightErrorCode =
+  | "ERR_COORDINATOR_CARD"
   | "ERR_QUOTA_HANDOFF"
   | "ERR_CLAIM_CONFLICT"
   | "ERR_WORKSPACE_INVALID"
@@ -46,6 +49,8 @@ export interface PreflightCheckInput {
   scope?: string[];
   projectName?: string;
   taskId?: string;
+  parentRef?: string;
+  createsChildCard?: boolean;
   isolated?: boolean;
   overrideAllowance?: boolean;
   allowanceOverrideReason?: string;
@@ -91,6 +96,18 @@ export function runSyncPreflightChecks(input: PreflightCheckInput): PreflightRes
   const env = mergeEnvironment(process.env, input.env);
   const permission = input.permission ?? "read-only";
   const resolvedSource = resolve(input.sourceRoot);
+
+  const vault = taskVault(input.projectRoot, env.AGENTDECK_OBSIDIAN_DIR);
+  const executionRef = input.taskId ?? (!input.createsChildCard ? input.parentRef : undefined);
+  const card = vault && executionRef ? findVaultCard(vault, executionRef, env.AGENTDECK_STATE_DIR) : undefined;
+  if (card && card.adType !== "task") {
+    return { ok: false, issues: [{
+      code: "ERR_COORDINATOR_CARD",
+      severity: "error",
+      message: coordinatorExecutionError(card.code || card.relativePath, "execute a worker directly"),
+      remediation: "Create a child execution card and delegate to that task.",
+    }] };
+  }
 
   // 1. ERR_WORKSPACE_INVALID
   let workspaceValid = false;

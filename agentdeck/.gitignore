@@ -25,8 +25,8 @@ node_modules/
 .claude/settings.local.json
 **/.obsidian/workspace.json
 **/.obsidian/workspace-mobile.json
-!docs/demo-vault/en/.obsidian/workspace.json
-!docs/demo-vault/zh/.obsidian/workspace.json
+!docs/.demo-vault/en/.obsidian/workspace.json
+!docs/.demo-vault/zh/.obsidian/workspace.json
 *.local.*
 !*.example.json
 !*.example.yaml
@@ -40,10 +40,27 @@ __pycache__/
 /其他任务/
 /Other Tasks/
 .obsidian/plugins/*/data.json
-docs/demo-vault/*/.obsidian/plugins/
-docs/demo-vault/*/.agentdeck/
+docs/.demo-vault/*/.obsidian/plugins/
+docs/.demo-vault/*/.agentdeck/
 /.agentdeck/state/*.db*
 /.agentdeck/state/*.sqlite*
 /.agentdeck/state/*.log*
 /.agentdeck/state/*.tmp
 /docs/assets/.capture/
+
+# Private vault files
+/工作台.md
+/任务索引.base
+/Tasks.base
+/Dashboard.md
+.agentdeck/state/*
+!.agentdeck/state/*.example.*
+!.agentdeck/state/context/
+.agentdeck/state/context/*
+!.agentdeck/state/context/api.md
+.obsidian/plugins/*/data.json
+.obsidian/workspace-mobile.json
+.obsidian/graph.json
+.mcp.json
+.agents/
+.claude/

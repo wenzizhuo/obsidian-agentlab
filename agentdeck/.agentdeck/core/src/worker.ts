@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 import { scopeDirectories } from "./core/scope.js";
 
 import { buildCodexMcpOverride, getAgentAdapter, loadAgentRegistry } from "./adapters/adapter.js";
-import { getAgentDeckPaths } from "./core/database.js";
+import { getAgentDeckPaths, openDatabase } from "./core/database.js";
 import { cardFolders } from "./core/i18n.js";
 import { checkQuota } from "./core/quota.js";
 import { resolveEffectiveModel } from "./core/tiers.js";
@@ -115,6 +115,7 @@ export interface PromptArtifact {
   permission: string;
   agent: string;
   model: string | null;
+  selection?: { tier?: string; effort?: string; serviceTier?: string; modelMapped: boolean; effortMapped: boolean };
   created_at: string;
 }
 
@@ -127,6 +128,7 @@ export function persistPromptArtifact(opts: {
   permission: string;
   agent: string;
   model?: string | null;
+  selection?: PromptArtifact["selection"];
 }): { path: string; artifact: PromptArtifact } {
   const byIdDir = join(opts.projectRoot, ".agentdeck", "raw", "by-id", opts.taskId);
   mkdirSync(byIdDir, { recursive: true });
@@ -151,11 +153,22 @@ export function persistPromptArtifact(opts: {
     permission: opts.permission,
     agent: opts.agent,
     model: opts.model ?? null,
+    ...(opts.selection ? { selection: opts.selection } : {}),
     created_at: new Date().toISOString(),
   };
   const filePath = join(byIdDir, `round-${String(round).padStart(2, "0")}_prompt.json`);
   writeFileSync(filePath, `${JSON.stringify(artifact, null, 2)}\n`, "utf8");
   return { path: filePath, artifact };
+}
+
+export function compactContextMap(map: string): string {
+  if (Buffer.byteLength(map) <= 1800) return map;
+  const index = map.split("\n").flatMap(line => {
+    const match = /^\| \[(.+?)\]\(\.\/(.+?)\.md\)/.exec(line);
+    return match ? [match[2] + ": " + match[1]] : [];
+  });
+  return [map.split("\n")[0], ...index.slice(0, 20),
+    "Use context_map for details and read_chunk only as needed. For card takeover use status(view=resume)."].join("\n");
 }
 
 export function delegatedPrompt(
@@ -198,7 +211,7 @@ export function delegatedPrompt(
     request,
     "",
     "Project context map:",
-    contextMap(projectRoot, sourceRoot),
+    compactContextMap(contextMap(projectRoot, sourceRoot)),
   ].join("\n");
 }
 
@@ -322,10 +335,10 @@ async function main(): Promise<void> {
       explicitModel: task.modelOverride,
       tier: task.modelTier,
     });
-    const cliModel = selectedModel;
+    const cliModel = task.effort ? { ...selectedModel, effort: task.effort } : selectedModel;
     runId = startTaskRun(task.id, task.agent, Boolean(task.sessionId), projectRoot, {
       model: selectedModel?.model,
-      effort: selectedModel?.effort,
+      effort: cliModel?.effort,
       modelTier: task.modelTier ?? undefined,
     });
     const binPath = fileURLToPath(new URL("../bin/agentdeck.mjs", import.meta.url));
@@ -417,6 +430,8 @@ async function main(): Promise<void> {
           Boolean(task.allowanceOverride),
           workerNotes,
         );
+    const template = task.sessionId ? adapter.resume.args : adapter.run.args;
+    const serviceTier = template.find(x => x.startsWith("service_tier="))?.split("=")[1]?.replaceAll('"', "");
     persistPromptArtifact({
       projectRoot,
       taskId: task.id,
@@ -425,7 +440,14 @@ async function main(): Promise<void> {
       executionRoot: workspaceRoot,
       permission: task.permission ?? "read-only",
       agent: task.agent,
-      model: selectedModel?.model ?? null,
+      model: cliModel?.model ?? null,
+      selection: {
+        tier: task.modelTier, serviceTier, effort: cliModel?.effort,
+        modelMapped: !!adapter.modelEnv?.model || (template.includes("{modelArgs}") &&
+          !!adapter.modelFlags?.model?.some(x => x.includes("{value}"))),
+        effortMapped: !!adapter.modelEnv?.effort || (template.includes("{modelArgs}") &&
+          !!adapter.modelFlags?.effort?.some(x => x.includes("{value}"))),
+      },
     });
     const result = await runAgent({
       agent: task.agent,
@@ -439,9 +461,15 @@ async function main(): Promise<void> {
       mcpArgs,
       permission: task.permission,
       logPath: task.logPath,
-      onSpawn: (processId) => setTaskAgentProcess(task.id, processId, projectRoot),
+      onSpawn: (processId) => {
+        if (processId && runId !== undefined) {
+          captureRunMessage(projectRoot, runId, "effective_prompt", effectivePrompt, task.handoffReason);
+        }
+        setTaskAgentProcess(task.id, processId, projectRoot);
+      },
       onOutput: (stdout) => { output = stdout; },
     });
+    captureRunMessage(projectRoot, runId, "agent_reply", result.finalMessage);
     finishTaskRun(runId, "completed", projectRoot, result.usage, undefined, result.model, {
     });
     noticeBudget(task.id, projectRoot);
@@ -506,12 +534,27 @@ async function main(): Promise<void> {
     }
     if (!isStoppedByUser(getTask(task.id, projectRoot).status)) {
       failTask(task.id, message, projectRoot);
-      await backfillParentCardIfNeeded(task.id, projectRoot);
     }
+    await backfillParentCardIfNeeded(task.id, projectRoot);
   }
 }
 
-const BACKFILL_TERMINAL_STATUSES = new Set(["completed", "failed", "blocked"]);
+// Capture at the adapter boundary, independently of mutable task.result and later retries.
+function captureRunMessage(root: string, id: number, field: "effective_prompt" | "agent_reply", text: string, reason?: string) {
+  let db;
+  try {
+    db = openDatabase(root);
+    db.prepare(`UPDATE task_runs SET ${field} = COALESCE(${field}, ?),
+      transfer_reason = COALESCE(transfer_reason, ?) WHERE id = ?`).run(text, reason ?? null, id);
+  } catch (error) {
+    // A journal failure must not interrupt a spawned agent or discard its final result.
+    console.warn("AgentDeck could not capture run", id, field, error);
+  } finally {
+    db?.close();
+  }
+}
+
+const BACKFILL_TERMINAL_STATUSES = new Set(["completed", "failed", "blocked", "cancelled"]);
 
 async function withParentBackfillLock<T>(
   projectRoot: string,
@@ -613,6 +656,8 @@ export async function backfillParentCardIfNeeded(
 
   try {
     await withParentBackfillLock(projectRoot, finalTask.parentId, async () => {
+      const parent = getTask(finalTask.parentId!, projectRoot);
+      if (["closed", "cancelled"].includes(parent.status)) return;
       const parentCard = findTaskCard(obsidianDir, finalTask.parentId!);
       let isPythonOwned = false;
       if (parentCard?.path && existsSync(parentCard.path)) {

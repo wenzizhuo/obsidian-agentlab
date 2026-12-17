@@ -1,3 +1,5 @@
+> Historical design notes. Use the root README and current guides for setup and support.
+
 # How Deck Core differs: prior art
 
 Deck Core is not the first tool to run several coding agents at once, to give them a shared place to talk, or to let one agent call another. This page compares it with the closest projects we found in 2025–2026, says where they overlap, and says where they are stronger.

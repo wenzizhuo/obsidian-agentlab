@@ -268,10 +268,32 @@ describe("SSH remote targets and Python read-only probe", () => {
       };
     }
 
-    // 1. Unconfigured target returns clean configured=false hint without throwing
-    const unconfigured = await callTool(emptyServer.baseUrl, "remote_host_telemetry", { target: "any" });
-    assert.equal(unconfigured.isError, false, unconfigured.text);
-    assert.equal((JSON.parse(unconfigured.text) as { configured: boolean }).configured, false);
+    async function listTools(baseUrl: string): Promise<string[]> {
+      const res = await fetch(`${baseUrl}/mcp/${TEST_SECRET}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      });
+      const text = await res.text();
+      const dataLine = text.split(/\r?\n/).find((l) => l.startsWith("data: "));
+      const payload = JSON.parse(dataLine ? dataLine.slice(6) : text) as {
+        result?: { tools?: Array<{ name: string }> };
+      };
+      return (payload.result?.tools ?? []).map((t) => t.name);
+    }
+
+    // 1. Unconfigured server omits SSH probe tools entirely; configured server registers all 4
+    const emptyTools = await listTools(emptyServer.baseUrl);
+    for (const sshTool of ["remote_host_telemetry", "remote_queue_status", "remote_list_files", "remote_read_or_search"]) {
+      assert.equal(emptyTools.includes(sshTool), false, `emptyServer should omit ${sshTool}`);
+    }
+    const configuredTools = await listTools(server.baseUrl);
+    for (const sshTool of ["remote_host_telemetry", "remote_queue_status", "remote_list_files", "remote_read_or_search"]) {
+      assert.equal(configuredTools.includes(sshTool), true, `configured server should register ${sshTool}`);
+    }
 
     // 2. Telemetry + cache population
     simulateOffline = false;

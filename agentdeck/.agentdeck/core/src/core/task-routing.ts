@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAgentDeckPaths, openDatabase } from "./database.js";
 import { scopedClaimsOverlap } from "./claims.js";
+import { taskVault } from "./task-codes.js";
 import type { FinalizedWorkspace } from "./worktrees.js";
 import { pathInScope } from "./scope.js";
 
@@ -29,6 +30,10 @@ function readRoutesFile(file: string | URL): Routes | undefined {
   }
 }
 
+function fallbackHubRoot(): string {
+  return resolve(process.env.AGENTDECK_HUB_ROOT?.trim() || process.cwd());
+}
+
 export function resolveProjectRoutingPath(projectRoot?: string, explicitPath?: string, stateDir?: string): string | undefined {
   if (explicitPath && existsSync(explicitPath)) return explicitPath;
   const fromEnv = process.env.AGENTDECK_PROJECT_ROUTING?.trim();
@@ -37,8 +42,8 @@ export function resolveProjectRoutingPath(projectRoot?: string, explicitPath?: s
     const localInRoot = join(getAgentDeckPaths(projectRoot, stateDir).agentDeckDir, "project-routing.local.json");
     if (existsSync(localInRoot)) return localInRoot;
   }
-  const cwdLocal = join(getAgentDeckPaths(process.cwd()).agentDeckDir, "project-routing.local.json");
-  if (existsSync(cwdLocal)) return cwdLocal;
+  const hubLocal = join(getAgentDeckPaths(fallbackHubRoot(), stateDir).agentDeckDir, "project-routing.local.json");
+  if (existsSync(hubLocal)) return hubLocal;
   try {
     if (existsSync(HUB_LOCAL_ROUTING_URL)) return fileURLToPath(HUB_LOCAL_ROUTING_URL);
   } catch {
@@ -55,7 +60,7 @@ export function loadProjectRoutes(projectRoot?: string, explicitPath?: string, s
   if (projectRoot) {
     candidates.push(join(getAgentDeckPaths(projectRoot, stateDir).agentDeckDir, "project-routing.local.json"));
   }
-  candidates.push(join(getAgentDeckPaths(process.cwd()).agentDeckDir, "project-routing.local.json"));
+  candidates.push(join(getAgentDeckPaths(fallbackHubRoot(), stateDir).agentDeckDir, "project-routing.local.json"));
   candidates.push(HUB_LOCAL_ROUTING_URL);
   candidates.push(FALLBACK_ROUTING_URL);
 
@@ -167,7 +172,7 @@ export function businessFile(file: string): boolean {
 export function scopedFiles(root: string, scope?: string[]): Map<string,string> {
   const files = new Map<string,string>();
   const base = canonical(root);
-  const vault = process.env.AGENTDECK_OBSIDIAN_DIR ?? (existsSync(join(base, ".obsidian")) ? base : undefined);
+  const vault = taskVault(base);
   const ignored = [process.env.AGENTDECK_STATE_DIR, ...(vault ? cardFolders.map(folder => join(vault, folder)) : [])]
     .filter((path): path is string => Boolean(path)).map(canonical);
   const skip = (path: string) => ignored.some(dir => below(dir, path));

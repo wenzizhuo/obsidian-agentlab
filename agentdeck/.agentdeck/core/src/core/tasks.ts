@@ -1,6 +1,7 @@
+import { assertExecutionCard, findVaultCard, listVaultCards } from "./card-policy.js";
 import { mergeEnvironment } from "./runner.js";
 import { cardCodePattern, codeFromCardPath, loadCardPolicy } from "./card-policy.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -23,9 +24,10 @@ import {
   releaseClaims,
 } from "./claims.js";
 import type { DatabaseSync } from "node:sqlite";
-import { describeScope, normalizeScope } from "./scope.js";
+import { describeScope, normalizeScope, patternWithinScope } from "./scope.js";
 import { checkQuota } from "./quota.js";
-import { getAgentDeckPaths, openDatabase } from "./database.js";
+import { getAgentDeckPaths, openDatabase, openReadOnlyDatabase } from "./database.js";
+import { executionOwnerKey } from "./execution.js";
 import { formatPreflightFailure, runSyncPreflightChecks } from "./preflight.js";
 import { createNotice } from "./notices.js";
 import { ensureCardTaskRow } from "./card-lineage.js";
@@ -222,6 +224,7 @@ export interface DelegateTaskInput extends AllowanceOverrideRequest {
   reworkOf?: string;
   env?: NodeJS.ProcessEnv;
   /** Remote request identity committed with task creation. */
+  requestId?: string;
   request?: { key: string; fingerprint: string; callerModel?: string; callerEffort?: string };
   requireScope?: boolean;
 }
@@ -421,7 +424,7 @@ const transientFileErrors = new Set(["EPERM", "EACCES", "EBUSY"]);
  * same moment), retry briefly and then skip this refresh instead of failing.
  */
 function writeTaskFile(task: AgentDeckTask, projectRoot: string, vault = taskVault(projectRoot), requireMirror = false,
-  options: { stateDir?: string; projectRoutingPath?: string; code?: string } = {}): void {
+  options: { stateDir?: string; projectRoutingPath?: string; code?: string; projectName?: string } = {}): void {
   mkdirSync(dirname(task.taskFile), { recursive: true });
   const temporary = `${task.taskFile}.${process.pid}.tmp`;
   writeFileSync(temporary, taskMarkdown(task, projectRoot), "utf8");
@@ -529,10 +532,12 @@ export function startTaskRun(
       database
         .prepare("UPDATE tasks SET effort = COALESCE(effort, ?) WHERE id = ?")
     }
-    return Number(
+    database.prepare("UPDATE tasks SET updated_by = ? WHERE id = ?").run(agent, taskId);
+    const startedAt = new Date().toISOString();
+    const runId = Number(
       database
         .prepare(
-          "INSERT INTO task_runs (task_id, agent, model, effort, model_tier, resumed, status, started_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?)",
+          "INSERT INTO task_runs (task_id, agent, model, effort, model_tier, resumed, status, started_at, execution_kind, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, 'dispatch', ?)",
         )
         .run(
           taskId,
@@ -541,9 +546,14 @@ export function startTaskRun(
           inferredEffort ?? null,
           options.modelTier ?? null,
           resumed ? 1 : 0,
-          new Date().toISOString(),
+          startedAt,
+          startedAt,
         ).lastInsertRowid,
     );
+    database.prepare(
+      "UPDATE claims SET execution_run_id = ? WHERE execution_run_id IS NULL AND owner_key = ? AND task_id = ?",
+    ).run(runId, executionOwnerKey("", taskId), taskId);
+    return runId;
   } finally {
     database.close();
   }
@@ -580,9 +590,10 @@ export function finishTaskRun(
         ? inferEffortForModel(adapterForAgent(runRow.agent), effectiveModel, asModelTier(runRow.model_tier))
         : undefined
     );
-    database
+    const finishedAt = new Date().toISOString();
+    const finished = database
       .prepare(
-        "UPDATE task_runs SET status = ?, usage_json = ?, error = ?, model = COALESCE(?, model), effort = COALESCE(?, effort), finished_at = ? WHERE id = ? AND status = 'running'",
+        "UPDATE task_runs SET status = ?, usage_json = ?, error = ?, model = COALESCE(?, model), effort = COALESCE(?, effort), finished_at = ?, last_activity_at = ? WHERE id = ? AND status = 'running'",
       )
       .run(
         status,
@@ -590,10 +601,11 @@ export function finishTaskRun(
         error ?? null,
         cleanObserved ?? fallbackModel ?? null,
         inferredEffort ?? null,
-        new Date().toISOString(),
+        finishedAt,
+        finishedAt,
         runId,
       );
-    if (runRow && (observedModel || inferredEffort)) {
+    if (finished.changes && runRow && (observedModel || inferredEffort)) {
       database
         .prepare(
           "UPDATE tasks SET observed_model = COALESCE(?, observed_model), effort = COALESCE(?, effort) WHERE id = ?",
@@ -658,7 +670,7 @@ export function getTask(
         ...task,
         status: "orphaned",
         error:
-          "The detached task supervisor is no longer running. Cancel this stale task and delegate it again.",
+          "The detached task supervisor is no longer running. Verify agent PID, workspace and receipts before recovery. Do not replay automatically.",
       };
     }
     return task;
@@ -738,6 +750,10 @@ function updateTask(
   let changed = false;
   try {
     database.exec("BEGIN IMMEDIATE");
+    if (fields.status === "running") {
+      const row = database.prepare("SELECT parent_id,no_card FROM tasks WHERE id=? AND status='queued'").get(taskId);
+      if (row?.parent_id) checkParent(database, String(row.parent_id), Boolean(row.no_card));
+    }
     const assignments = entries.map(([name]) => `${name} = ?`).join(", ");
     const statusClause = onlyWhen?.length
       ? ` AND status IN (${onlyWhen.map(() => "?").join(", ")})`
@@ -750,8 +766,20 @@ function updateTask(
         ...(onlyWhen ?? []),
       );
     changed = result.changes > 0;
+    const now = String(fields.updated_at ?? new Date().toISOString());
+    if (changed && fields.status) {
+      const status = String(fields.status);
+      if (["cancelled", "paused", "failed", "needs_reassignment", "orphaned"].includes(status)) {
+        const runStatus = status === "failed" || status === "needs_reassignment" || status === "orphaned"
+          ? "failed" : "cancelled";
+        database.prepare(
+          "UPDATE task_runs SET status = ?, finished_at = COALESCE(finished_at, ?), last_activity_at = COALESCE(last_activity_at, ?) "
+          + "WHERE task_id = ? AND status = 'running' AND execution_kind = 'dispatch'",
+        ).run(runStatus, now, now, taskId);
+      }
+    }
     if (changed && (fields.dismissed_at || isParentCompletionStatus(fields.status))) {
-      dismissNoCardChildren(database, taskId, String(fields.updated_at ?? new Date().toISOString()));
+      dismissNoCardChildren(database, taskId, now);
     }
     database.exec("COMMIT");
   } finally {
@@ -783,7 +811,7 @@ function launchTaskWorker(
         task.id,
         { worker_pid: workerPid, updated_at: new Date().toISOString() },
         projectRoot,
-        ["queued", "running"], // the worker may already have started
+        ["queued"], // the winning worker records its own PID
       ).task;
     }
   }
@@ -831,7 +859,7 @@ function launchTaskWorker(
     task.id,
     { worker_pid: child.pid ?? null, updated_at: new Date().toISOString() },
     projectRoot,
-    ["queued", "running"], // the worker may already have started
+    ["queued"], // the winning worker records its own PID
     env,
   ).task;
 }
@@ -934,6 +962,7 @@ export function markTaskRunning(
     taskId,
     {
       status: "running",
+      worker_pid: process.pid,
       started_at: now,
       finished_at: null,
       updated_at: now,
@@ -954,7 +983,7 @@ export function setTaskAgentProcess(
     taskId,
     { agent_pid: processId, updated_at: new Date().toISOString() },
     projectRoot,
-    ["running", "failed", "cancelled", "paused"],
+    ["running"],
   );
 }
 
@@ -1182,6 +1211,43 @@ function validateAllowanceOverride(
   return { requestedBy, reason };
 }
 
+function checkParent(db: DatabaseSync, parentId?: string, noCard?: boolean) {
+  if (!parentId || !noCard) return;
+  const parent = db.prepare("SELECT status FROM tasks WHERE id = ?").get(parentId);
+  if (!parent || ["closed", "cancelled"].includes(String(parent.status))) {
+    throw new Error("Cannot launch a child under a closed, cancelled or missing parent.");
+  }
+}
+
+export function runtimeIssues(projectRoot: string) {
+  const db = openReadOnlyDatabase(projectRoot);
+  if (!db) throw new Error("No task database in requested hub");
+  try {
+    const workers = db.prepare(`SELECT t.id, t.status, t.worker_pid, t.agent_pid, t.parent_id, p.status AS parent_status
+      FROM tasks t LEFT JOIN tasks p ON t.parent_id=p.id
+      WHERE t.status IN ('running','queued') AND (t.no_card=1 OR t.worker_pid IS NOT NULL)`).all();
+    const commands = db.prepare(`SELECT c.id,c.task_id,c.status,c.revision,t.status AS task_status
+      FROM staged_commands c JOIN tasks t ON t.id=c.task_id
+      WHERE t.status IN ('closed','cancelled','completed') AND c.status IN ('staged','submitted','running')`).all();
+    // Migrated coordinators can still have a legacy execution row. Keep both identities explicit.
+    const vault = taskVault(projectRoot);
+    const cards = new Map(vault && (workers.length || commands.length)
+      ? listVaultCards(vault).filter(c => c.taskId).map(c => [c.taskId, c] as const) : []);
+    const cardInfo = (id: unknown) => {
+      const card = cards.get(String(id));
+      return card && { code: card.code, type: card.adType, status: card.status };
+    };
+    return {
+      workers: workers.map(row => ({
+        parent_card: cardInfo(row.parent_id),
+        ...row, parent_status: row.parent_status, supervisor: !row.worker_pid ? "unknown" : isProcessAlive(Number(row.worker_pid)) ? "pid-present" : "absent",
+        agent: !row.agent_pid ? "unknown" : isProcessAlive(Number(row.agent_pid)) ? "pid-present" : "absent",
+      })).filter(row => row.supervisor !== "pid-present" || isParentCompletionStatus(row["parent_status"])),
+      commands: commands.map(row => ({ ...row, card: cardInfo(row.task_id) })),
+    };
+  } finally { db.close(); }
+}
+
 export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
   const projectRoot = input.projectRoot ?? process.cwd();
   const inheritedEnvironment = mergeEnvironment(process.env, input.env);
@@ -1190,13 +1256,30 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
   if (input.noCard && (input.standaloneCard || input.code)) {
     throw new Error("noCard cannot be combined with standaloneCard or an explicit card code.");
   }
-  if (input.code && (input.parent || input.parentId || inheritedEnvironment.AGENTDECK_TASK_ID)) {
-    throw new Error("An explicit card code cannot be combined with a parent card.");
+  if (input.code && inheritedEnvironment.AGENTDECK_TASK_ID) {
+    throw new Error("An inherited worker cannot assign a card code.");
   }
   const registry = loadAgentRegistry(
     inheritedEnvironment.AGENTDECK_AGENTS_CONFIG, projectRoot, inheritedEnvironment.AGENTDECK_STATE_DIR,
   );
   const callerAgent = input.callerAgent || inheritedEnvironment.AGENTDECK_AGENT || "unknown";
+  if (input.requestId !== undefined) {
+    const { requestId, env: _env, request: _request, ...payload } = input;
+    if (!requestId.trim()) throw new Error("Empty requestId");
+    const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    const key = "local:" + hash([callerAgent, requestId]);
+    const fingerprint = hash([Object.entries(payload).filter(([,v]) => v !== undefined).sort(([a],[b]) => a.localeCompare(b)),
+      inheritedEnvironment.AGENTDECK_TASK_ID, inheritedEnvironment.AGENTDECK_WORKSPACE_ROOT]);
+    input = { ...input, request: { key, fingerprint } };
+    const db = openDatabase(projectRoot, stateDir);
+    try {
+      const prev = db.prepare("SELECT task_id,content FROM task_web_notes WHERE request_id=? AND agent_id=?").get(key, callerAgent);
+      if (prev) {
+        if (JSON.parse(String(prev.content)).fingerprint !== fingerprint) throw new Error("Conflicting delegation requestId");
+        return getTask(String(prev.task_id), projectRoot, stateDir, taskVault(projectRoot, inheritedEnvironment.AGENTDECK_OBSIDIAN_DIR));
+      }
+    } finally { db.close(); }
+  }
   const allowanceOverride = validateAllowanceOverride(input, input.agent, callerAgent);
   const adapter = getAgentAdapter(input.agent, registry);
   const modelOverride = validateModelOverride(adapter, input.model);
@@ -1206,12 +1289,27 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
 
   const vault = taskVault(projectRoot, inheritedEnvironment.AGENTDECK_OBSIDIAN_DIR);
   const parentReference = input.parent || input.parentId || inheritedEnvironment.AGENTDECK_TASK_ID;
+  const effectiveNoCard = input.noCard ?? (parentReference ? !input.standaloneCard : false);
+  if (input.code && effectiveNoCard) throw new Error("An explicit code requires a standalone child card.");
+  const selectedParent = vault && parentReference ? findVaultCard(vault, parentReference, stateDir) : undefined;
+  const coordinatorParent = selectedParent?.adType !== "task" ? selectedParent : undefined;
+  if (input.code) assertExecutionCard(vault, input.code, "execute a worker directly", stateDir);
+  if (coordinatorParent && effectiveNoCard) {
+    assertExecutionCard(vault, parentReference!, "execute a worker directly", stateDir);
+  }
   let parentId: string | undefined;
   let cardParentId: string | undefined;
   let parentProjectName: string | undefined;
   let depth = input.depth ?? 1;
   let lineage = callerAgent === "unknown" ? [] : [callerAgent];
-  if (parentReference) {
+  if (coordinatorParent) {
+    parentProjectName = coordinatorParent.project;
+    // Card ancestry is independent of the worker hop limit.
+    if (coordinatorParent.adType === "sub_hub") {
+      if (!coordinatorParent.taskId) throw new Error("Sub-hub lacks a card identity.");
+      cardParentId = coordinatorParent.taskId;
+    }
+  } else if (parentReference) {
     const card = vault ? findTaskCard(vault, parentReference, projectRoutingPath, stateDir) : null;
     if (card?.project && !["null", "none", "undefined", "~"].includes(card.project.trim().toLowerCase())) {
       parentProjectName = card.project.trim();
@@ -1271,6 +1369,8 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
     overrideAllowance: input.overrideAllowance,
     allowanceOverrideReason: input.allowanceOverrideReason,
     allowUnscoped: !input.requireScope,
+    parentRef: parentReference,
+    createsChildCard: !effectiveNoCard,
     prompt: input.prompt,
     skipBinaryCheck: !input.requireScope,
     env: inheritedEnvironment,
@@ -1280,6 +1380,16 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
   }
   const projectClassification = classifyProject(sourceRoot, loadProjectRoutes(projectRoot, projectRoutingPath, stateDir), projectRoot, { project: input.projectName });
   const scope = normalizeScope(input.scope, sourceRoot);
+  const workerId = inheritedEnvironment.AGENTDECK_TASK_ID;
+  if (workerId) {
+    const owner = getTask(workerId, projectRoot, stateDir, vault);
+    if (owner.id !== parentId || owner.status !== "running" ||
+        relative(owner.worktreePath ?? owner.sourceRoot ?? projectRoot, sourceRoot) !== "" ||
+        (input.permission === "workspace-write" && (owner.permission !== "workspace-write" ||
+          !scope?.length || (owner.scope && scope.some(path => !patternWithinScope(owner.scope!, path)))))) {
+      throw new Error("Worker cannot change parent, workspace or expand delegated scope.");
+    }
+  }
   if (
     input.budgetTokens !== undefined &&
     (!Number.isInteger(input.budgetTokens) || input.budgetTokens <= 0)
@@ -1289,13 +1399,19 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
   if (scope) assertPathsUnclaimed(scope, projectRoot, sourceRoot, stateDir);
 
   if (input.code && !vault) throw new Error("An explicit card code requires an Obsidian vault.");
-  const effectiveNoCard = input.noCard ?? (parentReference ? !input.standaloneCard : false);
   const id = `task-${randomUUID()}`;
-  const targetProject = ((projectClassification.explicit || input.code) && projectClassification.project
+  if (coordinatorParent && input.projectName && input.projectName !== parentProjectName) {
+    throw new Error("A child of a coordinator card must belong to the same project.");
+  }
+  const targetProject = coordinatorParent && parentProjectName ? parentProjectName : ((projectClassification.explicit || input.code) && projectClassification.project
     ? projectClassification.project
     : input.projectName?.trim()) ?? "";
+  if (input.code && parentProjectName && parentProjectName !== targetProject) {
+    throw new Error("A numbered child must belong to its parent project.");
+  }
   const code = !effectiveNoCard && vault
-    ? reserveTaskCode(vault, id, targetProject, cardParentId, input.code, projectRoutingPath, stateDir).code
+    ? reserveTaskCode(vault, id, targetProject, cardParentId, input.code, projectRoutingPath, stateDir,
+        coordinatorParent?.adType === "project_hub").code
     : undefined;
   const duplicateWarnings = findSimilarActiveTasks(input.prompt, projectRoot, stateDir).map(
     (similar) =>
@@ -1366,6 +1482,9 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
   const database = openDatabase(projectRoot, stateDir);
   try {
     database.exec("BEGIN IMMEDIATE");
+    checkParent(database, parentId, task.noCard);
+    if (input.request && database.prepare("SELECT 1 FROM task_web_notes WHERE request_id=? AND agent_id=?")
+      .get(input.request.key, callerAgent)) throw new Error("Concurrent duplicate delegation. Retry with the same request ID.");
     if (reworkId) {
       database.prepare(`UPDATE tasks SET dismissed_at = ? WHERE id = ? AND dismissed_at IS NULL
         AND status IN (${childReworkStatuses.map(() => "?").join(", ")})`).run(now, reworkId, ...childReworkStatuses);
@@ -1381,9 +1500,10 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
           id, agent, prompt, status, parent_id, depth, task_file, log_path,
           caller_agent, source_root, worktree_path, branch_name, base_commit,
           changed_files_json, scope_json, budget_tokens, model_tier, model_tier_reason, model_override, effort,
+          created_by, updated_by,
           allowance_override_json, project_name, title, permission, no_card, rework_of, anchor_json,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         task.id,
@@ -1406,6 +1526,8 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
         task.modelTierReason ?? null,
         task.modelOverride ?? null,
         task.effort ?? null,
+        callerAgent !== "unknown" ? callerAgent : null,
+        callerAgent !== "unknown" ? callerAgent : null,
         allowanceOverride ? JSON.stringify(allowanceOverride) : null,
         task.projectName ?? null,
         task.title ?? null,
@@ -1463,7 +1585,9 @@ export function delegateTask(input: DelegateTaskInput): AgentDeckTask {
     });
   }
   try {
-    writeTaskFile(task, projectRoot, vault, true, { stateDir, projectRoutingPath, code: input.code });
+    writeTaskFile(task, projectRoot, vault, true, {
+      stateDir, projectRoutingPath, code: input.code, projectName: coordinatorParent?.project,
+    });
     const launched = launchTaskWorker(task, projectRoot, input.env);
     return {
       ...launched,
@@ -1493,6 +1617,7 @@ export function replyToTask(
   options: TaskActionOptions = {},
 ): AgentDeckTask {
   const projectRoot = options.projectRoot ?? process.cwd();
+  assertExecutionCard(taskVault(projectRoot), taskId, "execute a worker directly");
   const task = getTask(taskId, projectRoot);
   taskId = task.id;
   if (task.conversationClosedAt) {
@@ -1519,6 +1644,7 @@ export function replyToTask(
   const database = openDatabase(projectRoot);
   try {
     database.exec("BEGIN IMMEDIATE");
+    checkParent(database, task.parentId, task.noCard);
     const updated = database
       .prepare(
         `UPDATE tasks SET status = 'queued', result = NULL, error = NULL, dismissed_at = NULL,
@@ -1617,11 +1743,13 @@ function closeRunningRuns(
 ): void {
   const database = openDatabase(projectRoot);
   try {
+    const now = new Date().toISOString();
     database
       .prepare(
-        "UPDATE task_runs SET status = ?, finished_at = ? WHERE task_id = ? AND status = 'running'",
+        "UPDATE task_runs SET status = ?, finished_at = ?, last_activity_at = COALESCE(last_activity_at, ?) "
+        + "WHERE task_id = ? AND status = 'running' AND execution_kind = 'dispatch'",
       )
-      .run(status, new Date().toISOString(), taskId);
+      .run(status, now, now, taskId);
   } finally {
     database.close();
   }
@@ -1753,6 +1881,9 @@ function stopTask(
       `Task "${taskId}" is already ${before.status} and cannot be ${as}.`,
     );
   }
+  if (before.status === "orphaned" && before.agentPid && isProcessAlive(before.agentPid)) {
+    throw new Error("Orphaned task still has a live or reused agent PID. Verify identity before recovery.");
+  }
   const verb = as === "paused" ? "Paused" : "Cancelled";
   const now = new Date().toISOString();
   const stopped = updateTask(
@@ -1772,8 +1903,10 @@ function stopTask(
   if (!stopped.changed) {
     throw new Error(`Task "${taskId}" changed before it could be ${as}.`);
   }
-  stopProcess(before.agentPid);
-  stopProcess(before.workerPid);
+  if (before.status !== "orphaned") {
+    stopProcess(before.agentPid);
+    stopProcess(before.workerPid);
+  }
   closeRunningRuns(taskId, "cancelled", projectRoot);
   try {
     const finalized = directWorkspaceResult(before, projectRoot) ?? finalizeTaskWorkspace(workspaceInput(before, projectRoot));
@@ -1883,11 +2016,14 @@ export function writeHandoffNote(task: AgentDeckTask, reason: string, projectRoo
   ];
   if (requests.length > 1) {
     lines.push("", "## Later requests", "");
-    for (const request of requests.slice(1)) lines.push(`- ${request.content.split("\n")[0]}`);
+    for (const request of requests.slice(1)) {
+      if (!request.content.startsWith("Deck Core handed this task to you from ")) lines.push(`- ${request.content}`);
+    }
   }
   lines.push("", "## Progress notes", "");
   if (notes.length === 0) lines.push("- None were logged; inspect the saved changes before continuing.");
-  for (const note of notes) lines.push(`- ${note.created_at} ${note.agent}: ${note.note}`);
+  if (notes.length > 5) lines.push(`- Earlier notes omitted. Retrieve journal for ${task.id} if needed.`);
+  for (const note of notes.slice(-5)) lines.push(`- ${note.created_at} ${note.agent}: ${note.note}`);
   const lastReply = replies.at(-1)?.content;
   if (lastReply) lines.push("", "## Last reply from the previous agent", "", lastReply);
   const text = `${lines.join("\n")}\n`;
@@ -1966,6 +2102,7 @@ export async function reassignTask(
   } = {},
 ): Promise<AgentDeckTask> {
   const projectRoot = options.projectRoot ?? process.cwd();
+  assertExecutionCard(taskVault(projectRoot, options.env?.AGENTDECK_OBSIDIAN_DIR), taskId, "execute a worker directly", options.env?.AGENTDECK_STATE_DIR);
   const allowedFrom = options.allowedFrom ?? ["needs_reassignment", "failed"];
   const task = getTask(taskId, projectRoot);
   taskId = task.id;
@@ -2005,7 +2142,7 @@ export async function reassignTask(
     tier: nextTier,
   });
   const persistedModel = inheritedModel ?? resolvedModel?.model ?? null;
-  const persistedEffort = resolvedModel?.effort ?? null;
+  const persistedEffort = (!modelOverride && agent === task.agent ? task.effort : undefined) ?? resolvedModel?.effort ?? null;
   const reason = options.reason ?? task.handoffReason ?? "manual reassignment";
   const note = writeHandoffNote(task, reason, projectRoot);
   const prompt = [
@@ -2026,6 +2163,7 @@ export async function reassignTask(
   const database = openDatabase(projectRoot);
   try {
     database.exec("BEGIN IMMEDIATE");
+    checkParent(database, task.parentId, task.noCard);
     const statusList = allowedFrom.map(() => "?").join(", ");
     const updated = database
       .prepare(
@@ -2041,7 +2179,7 @@ export async function reassignTask(
         persistedModel,
         nextTier ?? null,
         modelOverride ? `explicit model chosen by ${callerAgent}`
-          : agent !== task.agent && task.modelOverride ? null : task.modelTierReason ?? null,
+          : agent !== task.agent ? null : task.modelTierReason ?? null,
         persistedEffort,
         allowanceOverride ? JSON.stringify(allowanceOverride) : null,
         workspace.sourceRoot,
@@ -2056,6 +2194,10 @@ export async function reassignTask(
     if (updated.changes === 0) {
       throw new Error(`Task "${taskId}" changed before it could be reassigned.`);
     }
+    database.prepare(
+      "UPDATE task_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, ?), last_activity_at = COALESCE(last_activity_at, ?) "
+      + "WHERE task_id = ? AND status = 'running' AND execution_kind = 'dispatch'",
+    ).run(now, now, taskId);
     database
       .prepare(
         "INSERT INTO task_messages (task_id, role, content, created_at) VALUES (?, 'user', ?, ?)",

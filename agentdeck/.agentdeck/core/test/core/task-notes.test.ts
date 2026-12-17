@@ -1,5 +1,6 @@
+import { taskHistory } from "../../src/core/history.js";
 import { deckLabels } from "../../src/core/i18n.js";
-import { formatHandoffNextBlock } from "../../src/core/task-notes.js";
+import { progressDelta, formatHandoffNextBlock } from "../../src/core/task-notes.js";
 import { formatDispatchPrompt } from "../../src/core/task-notes.js";
 import "../fixtures/isolate-env.js";
 import assert from "node:assert/strict";
@@ -17,7 +18,7 @@ import { stageCommand, updateCommand } from "../../src/core/commands.js";
 import { recordTaskWorkspaceResult } from "../../src/core/tasks.js";
 import { candidateProject, observedWrites, scopedFiles } from "../../src/core/task-routing.js";
 import { openDatabase } from "../../src/core/database.js";
-import { formatAttachmentCallout, formatBulletedSummary, formatLocalTimestamp, formatModelTokenLine, formatStructuredProse, rebuildObsidianTaskNotes, renderStructuredProgressEntry, resolveCallerIdentity, syncObsidianTaskNote } from "../../src/core/task-notes.js";
+import { formatAttachmentCallout, formatBulletedSummary, formatLocalTimestamp, formatModelTokenLine, formatStructuredProse, rebuildObsidianTaskNotes, rebuildTaskIndexFromCards, renderStructuredProgressEntry, resolveCallerIdentity, syncObsidianTaskNote } from "../../src/core/task-notes.js";
 import { findTaskCard } from "../../src/core/task-codes.js";
 
 const taskId = "1234abcd-1234-4000-8000-123456789abc";
@@ -39,6 +40,32 @@ async function makeProject(t: TestContext): Promise<{ projectRoot: string; vault
   }
   return { projectRoot, vault: join(projectRoot, "vault") };
 }
+
+test("verified archive survives mirror rebuild and search", async t => {
+  const {projectRoot,vault} = await makeProject(t);
+  const db = openDatabase(projectRoot);
+  try {
+    const add = db.prepare("INSERT INTO task_messages (task_id,role,content,created_at) VALUES (?,?,?,?)");
+    for (let i=0;i<10;i++) {
+      for (const role of ["user","assistant"]) add.run(taskId,role,role+"-sample-"+i,new Date(Date.parse(createdAt)+i*1000).toISOString());
+    }
+  } finally { db.close(); }
+  const file = syncObsidianTaskNote(taskId,projectRoot,vault)!;
+  const card = await readFile(file,"utf8");
+  assert.match(card,/ad:archive/);
+  assert.doesNotMatch(card,/assistant-sample-0/);
+  await writeFile(file,card.replace("<!-- ad:manual -->","<!-- ad:manual -->\nmanual test"));
+  syncObsidianTaskNote(taskId,projectRoot,vault);
+  assert.match(await readFile(file,"utf8"),/manual test/);
+  const all = taskHistory(taskId,vault);
+  for (let i=0;i<10;i++) for (const role of ["user","assistant"]) assert.ok(all.includes(role+"-sample-"+i));
+  assert.match(taskHistory(taskId,vault,"assistant-sample-0"),/assistant-sample-0/);
+  const dir = join(vault,".agentdeck","raw","by-id",taskId,"history");
+  const volumes = await readdir(dir);
+  assert.equal(volumes.length,7);
+  await writeFile(join(dir,volumes[0]!),"broken");
+  assert.throws(()=>taskHistory(taskId,vault),/checksum/);
+});
 
 test("an unset Obsidian directory leaves task notes and project state untouched", (t) => {
   const previous = process.env.AGENTDECK_OBSIDIAN_DIR;
@@ -66,7 +93,8 @@ test("writes an Obsidian note, persists its path, and rebuilds with current stat
   assert.match(initial, /Compare A \\\| B/);
   assert.ok(initial.includes("> [!ad-command]- 命令 " + staged.id));
   assert.match(initial, /^> ~~~~text\n> echo one\n> ~~~\n> echo two\n> ~~~~$/m);
-  assert.match(initial, /^> \[!ad-status\] ● 进行中$/m);
+  assert.doesNotMatch(initial, /<!-- ad:status -->|<!-- ad:retained -->/);
+  assert.match(initial, /data-status="running"/);
   assert.match(initial, /data-focus="next"/);
   assert.match(initial, /\[!ad-next\] 下一步\n> - \*\*回执\*\*/);
   assert.match(initial, /<span[^>]*><b>工作区<\/b>/);
@@ -181,18 +209,20 @@ test("renders per-round model and reasoning effort across multi-agent handoffs",
   assert.match(note, /^agents:\r?\n  - dsh\r?\n  - claude$/m);
   assert.match(note, /^models:\r?\n  - kimi-k3\.1-pro\r?\n  - deepseek-flash\[1m\]$/m);
   assert.match(note, /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/m);
-  assert.match(note, /^> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`主控`\r?\n> - \*\*Subagent 1\*\*：`DSH` · `kimi-k3\.1-pro` · `high` · `× \d+\.\ds`$/m);
-  assert.match(note, /^> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`主控`\r?\n> - \*\*Subagent 1\*\*：`Claude Code` · `deepseek-flash\[1m\]` · `× \d+\.\ds`$/m);
-  assert.doesNotMatch(note, /未知|默认/);
-  assert.equal(note.match(/^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/gm)?.length, 2);
-  assert.doesNotMatch(note, /^### ↳ /m);
-  assert.match(note, /# 进展与执行记录\n<!-- ad:interactions -->/);
-  assert.match(note, /\[!ad-dispatch\]- Prompt[\s\S]*\[!ad-reply\]- Reply[\s\S]*\[!ad-trace\]- 过程细节/);
+  assert.match(note, /^> \[!ad-model\] model\r?\n> `DSH` · `kimi-k3\.1-pro` · `high`$/m);
+  assert.match(note, /^> \[!ad-model\] model\r?\n> `Claude Code` · `deepseek-flash\[1m\]`$/m);
+  assert.match(note, /\[!ad-dispatch\]- Prompt[\s\S]*\[!ad-reply\]- Reply[\s\S]*\[!ad-trace\]- 执行细节/);
   assert.match(note, /<!-- ad:goal -->\n> \[!ad-goal\] 核心目标\n> Round 1 prompt\n<!-- \/ad:goal -->/);
   const progress = note.split("# 进展与执行记录")[1]!;
   assert.ok(progress.indexOf("Round 2 handoff") < progress.indexOf("Round 1 prompt"));
   assert.match(note, /> - \*\*资源用量\*\*：[\s\S]*?> - \*\*变更与核验\*\*：[\s\S]*?> - \*\*执行边界\*\*：[\s\S]*?> - \*\*追溯句柄\*\*：/);
   assert.doesNotMatch(note, /inputTokens|outputTokens|cachedInputTokens/);
+  const historical = note.replaceAll("[!ad-trace]- 执行细节", "[!ad-trace]- 过程细节");
+  await writeFile(notePath, historical);
+  syncObsidianTaskNote(taskId, projectRoot, vault);
+  const synced = await readFile(notePath, "utf8");
+  assert.equal(synced.split("# 进展与执行记录")[1]!.split("# 补充细节")[0],
+    historical.split("# 进展与执行记录")[1]!.split("# 补充细节")[0]);
 });
 
 test("keeps the hand-edited goal, constraints and acceptance blocks in the task body", async (t) => {
@@ -221,7 +251,7 @@ test("keeps the hand-edited goal, constraints and acceptance blocks in the task 
   assert.match(rebuilt, /<!-- ad:constraints -->\n> \[!ad-constraint\] 方案边界与关键约束\n> 保持种子表 23001–23251 不变。/);
   assert.match(rebuilt, /<!-- ad:acceptance -->\n> \[!ad-acceptance\] 验收标准\n> 251 段全部通过检查。\n<!-- \/ad:acceptance -->/);
   assert.match(rebuilt, /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/m);
-  assert.match(rebuilt, /^> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`Gemini`\r?\n> - \*\*Subagent 1\*\*：`Codex`$/m);
+  assert.match(rebuilt, /^> \[!ad-model\] model\r?\n> `Codex`$/m);
   assert.doesNotMatch(rebuilt, /^### ↳ /m);
   assert.doesNotMatch(rebuilt, /未知|默认/);
   assert.match(rebuilt, /<!-- ad:manual -->[\s\S]*完成 S08 组 3 成片并验收。[\s\S]*<!-- \/ad:manual -->/);
@@ -294,9 +324,11 @@ test("puts goal, result and evidence above folded Prompt and reply, omitting an 
   const meta = parse(note.split("---\n")[1]);
   assert.equal(meta.workspace, "D:/测试 项目");
   assert.equal(meta.worktree, "D:/树");
-  assert.equal(meta.status, "failed");
+  assert.equal(meta.status, "in_progress");
+  assert.equal(meta.blocked, true);
   assert.equal(meta.review_status, undefined);
-  assert.match(note, /<!-- ad:alert-meta \{[\s\S]*\[!ad-alert\] 运行异常\n> - \*\*阻塞类型\*\*：[\s\S]*退出码 7[\s\S]*\[!ad-evidence\] 已完成\n> - 部分结果[\s\S]*\[!ad-dispatch\]- Prompt/);
+  assert.match(note, /<!-- ad:alert-meta \{[\s\S]*\[!ad-alert\] 运行异常[\s\S]*退出码 7[\s\S]*部分结果[\s\S]*\[!ad-dispatch\]- Prompt/);
+  assert.doesNotMatch(note, /<!-- ad:status -->|<!-- ad:retained -->/);
   assert.match(note, /<!-- ad:goal -->\n> \[!ad-goal\] 核心目标\n> 第一项/);
   assert.match(note, /> 第一项\n>\n> 第二项\n>\n> 最后的约束/);
   assert.doesNotMatch(note, /暂存命令|\| ID \||\[!ad-command\]|等待本轮结果/);
@@ -407,7 +439,7 @@ test("非 Git 项目交付、只读分类、完整多轮、手工区及重分类
     assert.deepEqual(parse(card.split("---\n")[1]!).aliases, [alias]);
     assert.equal(findTaskCard(vault, alias)?.path, final);
     assert.equal(findTaskCard(vault, first)?.path, final);
-    assert.match(card,/# 进展与执行记录[\s\S]*第二问[\s\S]*第二答[\s\S]*第一问[\s\S]*第一答[\s\S]*过程细节[\s\S]*# 补充细节[\s\S]*人工批注/);
+    assert.match(card,/# 进展与执行记录[\s\S]*第二问[\s\S]*第二答[\s\S]*第一问[\s\S]*第一答[\s\S]*执行细节[\s\S]*# 补充细节[\s\S]*人工批注/);
     assert.equal(syncObsidianTaskNote(taskId,projectRoot,vault),final);
     assert.equal(await readFile(final,"utf8"),card);
     const dir=join(projectRoot,"scope");
@@ -566,7 +598,7 @@ test("formats ad:goal Callout with protected splitting, reads legacy bare ad:goa
   assert.match(rebuilt, /- \*\*建议 Scope\*\*：\n>   - `a\.ts`/);
 });
 
-test("a passed review refreshes the Deck Core card's ad:status and ad:next", async (t) => {
+test("a passed review refreshes the Deck Core card's ad:done and clears ad:next", async (t) => {
   const { projectRoot, vault } = await makeProject(t);
   const db = openDatabase(projectRoot);
   try {
@@ -580,8 +612,9 @@ test("a passed review refreshes the Deck Core card's ad:status and ad:next", asy
   }
   const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
   assert.match(note, /^review_status: passed$/m);
-  assert.match(note, /<!-- ad:status -->\n> \[!ad-status\] ✓ 待验收\n> 执行端 · Codex\n> 复核 · ✓ 已通过\n<!-- \/ad:status -->/);
-  assert.match(note, /<!-- ad:next -->\n> \[!ad-next\] 下一步\n> - \*\*结案\*\* · 第 1 轮复核已通过，可关闭或归档。\n<!-- \/ad:next -->/);
+  assert.match(note, /<!-- ad:done -->\n> \[!ad-evidence\] 交付物/);
+  assert.doesNotMatch(note, /<!-- ad:status -->|<!-- ad:retained -->/);
+  assert.doesNotMatch(note, /^> \[!ad-next\]/m);
 });
 
 test("delegate plan notes merge into round 1 and supply the controller model and effort", async (t) => {
@@ -607,8 +640,11 @@ test("delegate plan notes merge into round 1 and supply the controller model and
   }
   const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
   assert.match(note, /^## \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/m);
-  assert.match(note, /^> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`Web` · `Gemini`\r?\n> - \*\*Subagent 1\*\*：`Claude Code` · `deepseek-flash\[1m\]` · `high` · `✓ 0\.0s`$/m);
+  assert.match(note, /^> \[!ad-model\] model\r?\n> `Web` · `Gemini`$/m);
+  assert.match(note, /^> \[!ad-collab\]- 协作过程$/m);
+  assert.match(note, /> \*\*1\.\*\* `[^`]+` · \*\*Claude Code\*\* \(`deepseek-flash\[1m\]` · `high`\) · 已完成/);
   assert.doesNotMatch(note, /^### ↳ /m);
+  assert.doesNotMatch(note, /^### Subagent \d+$/m);
   assert.match(note, /Delegated to claude \(files: 1\)/);
   assert.doesNotMatch(note, /^### gemini-web:main（方案定稿）/m);
   const progress = note.split("# 进展与执行记录")[1]!;
@@ -670,11 +706,13 @@ test("enables ### Subagent N when >=2 runs share a round and renders 4-line trac
     db.close();
   }
   const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
-  assert.match(note, /> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`Gemini`\r?\n> - \*\*Subagent 1\*\*：`Claude Code` · `claude-sonnet-5-5-high` · `high` · `✓ 24\.1s`\r?\n> - \*\*Subagent 2\*\*：`DSH` · `deepseek-v4\.1-flash` · `high` · `✓ 14\.3s`/);
-  assert.match(note, /^### Subagent 1$/m);
-  assert.match(note, /^### Subagent 2$/m);
-  assert.match(note, /> - \*\*资源用量\*\*：输入 `1200`（缓存命中 `400`）· 输出 `300` tokens/);
-  assert.match(note, /> - \*\*资源用量\*\*：输入 `700`（缓存命中 `200`）· 输出 `150` tokens/);
+  assert.match(note, /^> \[!ad-model\] model\r?\n> `Gemini`$/m);
+  assert.match(note, /^> \[!ad-collab\]- 协作过程$/m);
+  assert.match(note, /> \*\*1\.\*\* `[^`]+` · \*\*Claude Code\*\* \(`claude-sonnet-5-5-high` · `high`\) · 已完成/);
+  assert.match(note, /> \*\*2\.\*\* `[^`]+` · \*\*DSH\*\* \(`deepseek-v4\.1-flash` · `high`\) · 已完成/);
+  assert.doesNotMatch(note, /^### Subagent \d+$/m);
+  assert.match(note, /> > - \*\*资源用量\*\*：输入 `1200`（缓存命中 `400`）· 输出 `300` tokens/);
+  assert.match(note, /> > - \*\*资源用量\*\*：输入 `700`（缓存命中 `200`）· 输出 `150` tokens/);
   assert.doesNotMatch(note, /inputTokens|freshInputTokens|cachedInputTokens|outputTokens/);
 });
 
@@ -789,12 +827,15 @@ test("single-subagent Web-delegated rounds render ### Subagent 1 and resolved mo
     db.close();
   }
   const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
-  assert.match(note, /^> \[!ad-model\] 协同模型\r?\n> - \*\*总控\*\*：`Web` · `Gemini`\r?\n> - \*\*Subagent 1\*\*：`Codex` · `gpt-6\.2-sol` · `high` · `✓ 0\.0s`$/m);
-  assert.match(note, /^### Subagent 1\n\n<div class="ad-receipt" data-status="done">[^\n]+<\/div>\n\nSingle child done$/m);
-  assert.match(note, /> \[!ad-dispatch\]- Prompt[\s\S]*Inspect single child/);
-  assert.ok(note.includes("> [!ad-reply]- Reply\n> **DONE** · `RESEARCH`\n>\n> **FACT**\n> Single child done"));
-  assert.doesNotMatch(note, /\[DONE \| RESEARCH\]/);
-  assert.match(note, /> \[!ad-trace\]- 过程细节[\s\S]*sid-web-1/);
+  assert.match(note, /^> \[!ad-model\] model\r?\n> `Web` · `Gemini`$/m);
+  assert.match(note, /^> \[!ad-collab\]- 协作过程$/m);
+  assert.match(note, /> \*\*1\.\*\* `[^`]+` · \*\*Codex\*\* \(`gpt-6\.2-sol` · `high`\) · 已完成 — Single child done/);
+  assert.doesNotMatch(note, /^### Subagent \d+$/m);
+  assert.doesNotMatch(note, /<div class="ad-receipt"/);
+  assert.match(note, /> > \[!ad-dispatch\]- 原始派单[\s\S]*Inspect single child/);
+  assert.match(note, /实际 Prompt 未捕获[\s\S]*真实回复[\s\S]*\[DONE \| RESEARCH\][\s\S]*Single child done/);
+  assert.equal(note.match(/\[DONE \| RESEARCH\]/g)?.length, 1);
+  assert.match(note, /> > \[!ad-trace\]- 执行细节[\s\S]*sid-web-1/);
 
   const structured = renderStructuredProgressEntry({
     controller: "gemini-web:main",
@@ -809,8 +850,9 @@ test("single-subagent Web-delegated rounds render ### Subagent 1 and resolved mo
       reply: "Done work",
     }],
   });
-  assert.match(structured, /^### Subagent 1\n\nExplicit legacy child summary\.$/m);
-  assert.ok(structured.includes("> [!ad-reply]- Reply\n> Done work"));
+  assert.match(structured, /^> \[!ad-collab\]- 协作过程$/m);
+  assert.match(structured, /> \*\*1\.\*\* \*\*Codex\*\* \(`gpt-6\.2-sol` · `high`\) · 已记录 — Explicit legacy child summary\./);
+  assert.ok(structured.includes("> > [!ad-reply]- 真实回复\n> > Done work"));
   assert.doesNotMatch(structured, /ad-receipt/);
 });
 
@@ -841,25 +883,38 @@ test("round children without Contract v1 receipts render capsules for their live
     db.close();
   }
   const note = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
-  assert.equal(note.match(/^### Subagent \d+$/gm)?.length, cases.length);
-  for (const [status, capsuleStatus, , , summary] of cases) {
-    const mode = status === "completed" ? "READ-ONLY" : "EXEC";
-    const capsule = `<div class="ad-receipt" data-status="${capsuleStatus}"><span class="ad-receipt-status">${capsuleStatus.toUpperCase()}</span><span class="ad-receipt-mode">${mode}</span></div>`;
-    assert.ok(note.includes(`${capsule}\n\n${summary}\n\n> [!ad-dispatch]- Prompt`), status);
+  assert.match(note, /^> \[!ad-collab\]- 协作过程$/m);
+  assert.doesNotMatch(note, /^### Subagent \d+$/m);
+  assert.doesNotMatch(note, /<div class="ad-receipt"/);
+  const expectedOutcomes: Record<string, string> = {
+    failed: "失败",
+    blocked: "阻塞",
+    cancelled: "已取消",
+    orphaned: "进程失联",
+    completed: "已完成",
+    queued: "排队中",
+    running: "执行中",
+    paused: "已暂停",
+  };
+  for (const [idx, [status, , , , summary]] of cases.entries()) {
+    const outcome = expectedOutcomes[status]!;
+    assert.ok(note.includes(`> **${idx + 1}.** `), status);
+    assert.ok(note.includes(`· ${outcome} — ${summary}`), status);
+    assert.ok(note.includes(`<!-- ad:sub:child-${status} -->`), status);
   }
 });
 
 test("structured progress renders every Contract v1 status with safe metadata and a clean summary", () => {
   const link = String.raw`[detail](C:\example\detail.md:7)`;
   const cases = [
-    { status: "DONE", mode: "IMPLEMENTATION", fields: "", formatted: "`IMPLEMENTATION`" },
-    { status: "DONE_WITH_FOLLOWUPS", mode: "IMPLEMENTATION", fields: " | next: `tests` | handoff",
+    { status: "DONE", outcome: "Done", mode: "IMPLEMENTATION", fields: "", formatted: "`IMPLEMENTATION`" },
+    { status: "DONE_WITH_FOLLOWUPS", outcome: "Done (follow-ups)", mode: "IMPLEMENTATION", fields: " | next: `tests` | handoff",
       formatted: "`IMPLEMENTATION` · `` next: `tests` `` · `handoff`" },
-    { status: "PARTIAL", mode: "RESEARCH", fields: " | team: A & B", formatted: "`RESEARCH` · `team: A & B`" },
-    { status: "BLOCKED", mode: "REVIEW", fields: ' | cause: missing_env | detail: <tag> "quote"',
+    { status: "PARTIAL", outcome: "Partial", mode: "RESEARCH", fields: " | team: A & B", formatted: "`RESEARCH` · `team: A & B`" },
+    { status: "BLOCKED", outcome: "Blocked", mode: "REVIEW", fields: ' | cause: missing_env | detail: <tag> "quote"',
       formatted: '`REVIEW` · `cause: missing_env` · `detail: <tag> "quote"`' },
   ];
-  for (const { status, mode, fields, formatted } of cases) {
+  for (const { status, outcome, mode, fields, formatted } of cases) {
     const header = `[${status} | ${mode}${fields}]`;
     const reply = [
       " ", `  ${header}  `, "", "## Evidence", "**FACT**", "FACT", "FACT:", "**ASSUMPTION**",
@@ -869,21 +924,12 @@ test("structured progress renders every Contract v1 status with safe metadata an
       controller: "gemini-web:main", summary: "Controller context.",
       subAgents: [{ agent: "Codex", reply, summary: "Previous structured summary." }],
     }, deckLabels.en);
-    const capsule = `<div class="ad-receipt" data-status="${status.toLowerCase()}">`
-      + `<span class="ad-receipt-status">${status}</span><span class="ad-receipt-mode">${mode}</span>`;
-    assert.ok(rendered.includes(`### Subagent 1\n\n${capsule}`), rendered);
-    assert.ok(rendered.includes("</div>\n\nVerified the work.\n\n> [!ad-reply]- Reply"), rendered);
-    assert.ok(rendered.includes(`> [!ad-reply]- Reply\n> **${status}** · ${formatted}\n>\n> ###### Evidence`), rendered);
-    assert.ok(rendered.includes("> Ignore this literal.\n> # Keep fenced heading"));
+    assert.ok(rendered.includes("> [!ad-collab]- Collaboration"), rendered);
+    assert.ok(rendered.includes(`> **1.** **Codex** · ${outcome} — Previous structured summary.`), rendered);
+    assert.ok(rendered.includes(`> > [!ad-reply]- Reply\n> > **${status}** · ${formatted}\n> >\n> > ###### Evidence`), rendered);
+    assert.ok(rendered.includes("> > Ignore this literal.\n> > # Keep fenced heading"));
     assert.ok(rendered.includes("[detail](<file:///C:/example/detail.md>)"));
     assert.ok(!rendered.includes(header));
-    if (status === "BLOCKED") {
-      assert.ok(rendered.includes('<span class="ad-receipt-cause">cause: missing_env</span>'));
-      assert.ok(rendered.includes('<span class="ad-receipt-meta">detail: &lt;tag&gt; &quot;quote&quot;</span>'));
-    }
-    if (status === "DONE_WITH_FOLLOWUPS") {
-      assert.ok(rendered.includes('<span class="ad-receipt-meta">handoff</span>'));
-    }
   }
 });
 
@@ -921,7 +967,7 @@ test("syncObsidianTaskNote renders a single-agent receipt round and keeps the le
   assert.match(note, /<div class="ad-receipt" data-status="partial">[^\n]+<\/div>\n\nOne step completed\./);
   assert.ok(note.includes("> [!ad-reply]- Reply\n> **PARTIAL** · `IMPLEMENTATION`\n>\n> ###### Evidence"));
   assert.ok(note.includes("[detail](<file:///C:/example/detail.md>)"));
-  assert.ok(note.includes("\n- Legacy summary.\n"));
+  assert.ok(note.includes("\n> - Legacy summary.\n"));
   assert.ok(note.includes("> [!ad-reply]- Reply\n> ###### Legacy heading\n>\n> - Legacy summary."));
   assert.doesNotMatch(note, /\[PARTIAL \| IMPLEMENTATION\]/);
 });
@@ -944,15 +990,17 @@ test("renders English progress, dispatch scope, trace, and default attachment ca
     subAgents: [{ agent: "Codex", trace: { changes: "One file", handle: "run-1" } }],
     attachment: { body: "Keep this line verbatim." },
   }, labels);
-  for (const caption of ["Team models", "Controller", "Dispatch", "Action", "Suggested scope",
+  for (const caption of ["Collaboration", "Dispatch", "Action", "Suggested scope",
     "Execution details", "Resource usage", "Trace reference", "Attachment (expand)"]) {
     assert.ok(rendered.includes(caption), caption);
   }
+  assert.match(rendered, /> \[!ad-model\] model\r?\n> `Gemini`/);
+  assert.doesNotMatch(rendered, /Team models/);
   assert.match(rendered, /> Keep this line verbatim\./);
   assert.match(formatHandoffNextBlock({ targetAgent: "Codex", fromAgent: "Web" }, labels), /Handoff target.*from/);
 });
 
-test("hashed project cards can recode to an explicit numbered code while keeping the hash alias", async t => {
+test("hashed cards can recode to an explicit numbered project code while keeping the hash alias", async t => {
   const { projectRoot, vault } = await makeProject(t);
   const routingFile = join(projectRoot, "project-routing.test.json");
   await writeFile(routingFile, JSON.stringify({
@@ -960,10 +1008,6 @@ test("hashed project cards can recode to an explicit numbered code while keeping
     roots: { Hashed: projectRoot },
     aliases: {},
     codes: { Hashed: "hs" },
-  }));
-  await mkdir(join(vault, ".agentdeck", "state"), { recursive: true });
-  await writeFile(join(vault, ".agentdeck", "state", "card-policy.json"), JSON.stringify({
-    numbering: { defaultProjectMode: "sequential", projectModes: { Hashed: "hash" } },
   }));
   const priorRouting = process.env.AGENTDECK_PROJECT_ROUTING;
   process.env.AGENTDECK_PROJECT_ROUTING = routingFile;
@@ -973,14 +1017,20 @@ test("hashed project cards can recode to an explicit numbered code while keeping
   });
   const db = openDatabase(projectRoot);
   try {
-    db.prepare("UPDATE tasks SET source_root=?, project_name='Hashed'").run(projectRoot);
+    db.prepare("UPDATE tasks SET source_root=?, project_name=NULL").run(projectRoot);
   } finally {
     db.close();
   }
   const hashedPath = syncObsidianTaskNote(taskId, projectRoot, vault)!;
   const hashCode = basename(hashedPath).split("_")[0]!;
-  assert.match(hashCode, /^ad-hs\.[a-z0-9]{4,5}$/);
+  assert.match(hashCode, /^ad-[a-z0-9]{4,5}$/);
 
+  const dbPromote = openDatabase(projectRoot);
+  try {
+    dbPromote.prepare("UPDATE tasks SET project_name='Hashed'").run();
+  } finally {
+    dbPromote.close();
+  }
   const recodedPath = syncObsidianTaskNote(taskId, projectRoot, vault, { code: "8.3" })!;
   assert.equal(existsSync(hashedPath), false);
   assert.equal(basename(recodedPath).split("_")[0], "ad-hs.8.3");
@@ -989,4 +1039,218 @@ test("hashed project cards can recode to an explicit numbered code while keeping
   assert.deepEqual(head.aliases, [hashCode]);
   assert.equal(findTaskCard(vault, hashCode, routingFile)?.code, "ad-hs.8.3");
   assert.equal(findTaskCard(vault, "ad-hs.8.3", routingFile)?.code, "ad-hs.8.3");
+});
+
+test("rebuild retains exact worker attempts, follow-ups, original evidence and manual notes", async t => {
+  const {projectRoot, vault} = await makeProject(t);
+  const db = openDatabase(projectRoot);
+  try {
+    db.prepare("INSERT INTO tasks(id,parent_id,no_card,agent,prompt,status,result,task_file,log_path,created_at,updated_at) VALUES('sub',?,1,'dsh','first','completed','returned','t','l',?,?)")
+      .run(taskId, createdAt, createdAt);
+    const run = db.prepare("INSERT INTO task_runs(task_id,agent,status,effective_prompt,agent_reply,error,transfer_reason,started_at) VALUES('sub',?,?,?,?,?,?,?)");
+    run.run("codex","failed","wire one\n## heading\n~~~",null,"timeout",null,createdAt);
+    run.run("codex","completed","retry","partial",null,null,createdAt);
+    run.run("dsh","completed","wire two","returned",null,"transfer reason",createdAt);
+    const msg = db.prepare("INSERT INTO task_messages(task_id,role,content,created_at) VALUES('sub',?,?,?)");
+    msg.run("user","follow-up", createdAt);
+    msg.run("assistant","returned", createdAt);
+  } finally { db.close(); }
+  const path = syncObsidianTaskNote(taskId, projectRoot, vault)!;
+  const first = await readFile(path,"utf8");
+  await writeFile(path, first.replace("<!-- /ad:evidence -->", "> proof-1\n<!-- /ad:evidence -->")
+    .replace("<!-- ad:manual -->", "<!-- ad:manual -->\nhandwritten") + "\n## Extra notes\nuntagged\n");
+  const next = await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8");
+  assert.match(next, /wire one\n> > ## heading\n> > ~~~[\s\S]*真实回复[\s\S]*timeout[\s\S]*retry[\s\S]*partial[\s\S]*wire two[\s\S]*returned[\s\S]*transfer reason/);
+  assert.match(next, /follow-up/);
+  assert.match(next, /proof-1/);
+  assert.match(next, /handwritten/);
+  assert.match(next, /untagged/);
+  assert.equal(await readFile(syncObsidianTaskNote(taskId, projectRoot, vault)!, "utf8"), next);
+});
+
+test("resume keeps hub decisions and drops directory markup and repeated topics", async () => {
+  const {resumeView} = await import("../../src/core/resume.js");
+  const hub = resumeView("<!-- ad:hub-goal -->\n> [!ad-goal] Goal\n> Focus\n<!-- /ad:hub-goal -->\n" +
+    "HTML_NAV\n<!-- ad:hub-notes -->\n## Notes\nKeep this\n<!-- /ad:hub-notes -->");
+  assert.equal(hub.goal,"Focus");
+  assert.equal(hub.notes,"Keep this");
+  assert.ok(!JSON.stringify(hub).includes("HTML_NAV"));
+  const view = resumeView("<!-- ad:status -->\n> [!ad-status] Progress\n> Found\n<!-- /ad:status -->\n" +
+    "<!-- ad:interactions -->\n## 2026-12-12\n\n- **Audit** · Found\n");
+  assert.equal(view.latest,undefined);
+  const modernView = resumeView("<!-- ad:goal -->\n> [!ad-goal] Goal\n> Ship v2\n<!-- /ad:goal -->\n" +
+    "<!-- ad:interactions -->\n## 2026-12-16 16:00:00\n\n- Latest round completed.\n");
+  assert.equal(modernView.progress, "Latest round completed.");
+  assert.equal(modernView.latest, "Latest round completed.");
+  const entry = renderStructuredProgressEntry({controller:"Mock",summary:"Audit",reply:"清除重复编号。"},deckLabels.zh);
+  assert.ok(entry.includes("- 清除重复编号。"));
+});
+
+test("markdown attachments omit fences, handoff appendix renders normal Markdown, and resumeView extracts takeover context", async () => {
+  const { formatHandoffAppendixCallout } = await import("../../src/core/task-notes.js");
+  const { resumeView } = await import("../../src/core/resume.js");
+
+  const mdAttach = formatAttachmentCallout("阶段方案", "## 核心共识\n\n- 正常渲染", "markdown");
+  assert.ok(mdAttach.includes("> [!ad-attachment]- 阶段方案\n> ## 核心共识\n>\n> - 正常渲染"));
+  assert.doesNotMatch(mdAttach, /```markdown/);
+
+  const handoff = formatHandoffAppendixCallout("给 Codex 的接力附录", "## 待核查项\n\n1. 先跑单测\n\n```ts\nconst ok = true;\n```");
+  assert.ok(handoff.includes("> [!ad-handoff]- 给 Codex 的接力附录\n> #### 待核查项"));
+  assert.ok(handoff.includes("> ```ts\n> const ok = true;\n> ```"));
+  assert.doesNotMatch(handoff, /```markdown/);
+
+  const sampleCard = [
+    "---",
+    "code: ad-ex.9",
+    "status: in_progress",
+    "---",
+    "# 任务概览",
+    "<!-- ad:status -->",
+    "> [!ad-status] 当前进展",
+    "> 完成首轮设计",
+    "<!-- /ad:status -->",
+    "# 进展与执行记录",
+    "<!-- ad:interactions -->",
+    "## 2026-12-14 23:40:00",
+    "",
+    "- 完成跨端写作契约与多 Agent 协作折叠块。",
+    "",
+    "> [!ad-model] model",
+    "> `Gemini` · `high`",
+    "",
+    "> [!ad-collab]- 协作过程",
+    "> **1.** `23:35:00` · **Codex** (`gpt-6.3-astra` · `medium`) · 失败 — 首次核验超时",
+    ">",
+    "> > [!ad-dispatch]- 原始派单",
+    "> > 检查超时原因",
+    ">",
+    "> > [!ad-reply]- 真实回复",
+    "> > 超时退出",
+    ">",
+    "> **2.** `23:38:00` · **Claude Code** (`claude-sonnet` · `high`) · 已完成 — 补充边界测试通过",
+    "",
+    "> [!ad-dispatch]- 用户指令原文",
+    "> 不得作为传达命令",
+    "",
+    "> [!ad-dispatch]- 传达命令",
+    "> 本地端给下一端的命令",
+    "",
+    handoff,
+  ].join("\n");
+
+  const resumed = resumeView(sampleCard) as {
+    handoff_context?: Array<{ round: string; kind: string; title: string; content: string }>;
+    latest_collab?: { round: string; actions: string[] };
+  };
+  assert.ok(!resumed.handoff_context?.some(item => item.title === "用户指令原文"));
+  assert.ok(resumed.handoff_context?.some((item) =>
+    item.kind === "dispatch" && item.title === "传达命令" && item.content === "本地端给下一端的命令"
+  ));
+  assert.ok(resumed.handoff_context?.some((item) =>
+    item.kind === "handoff" && item.title === "给 Codex 的接力附录"
+  ));
+  assert.match(resumed.handoff_context?.find((item) => item.kind === "handoff")?.content ?? "", /#### 待核查项/);
+  assert.equal(resumed.latest_collab?.actions.length, 2);
+  assert.match(resumed.latest_collab?.actions[0] ?? "", /Codex.*失败/);
+  assert.match(resumed.latest_collab?.actions[1] ?? "", /Claude Code.*已完成/);
+});
+
+test("omit discussion echoes but retain new evidence and formal exchanges", () => {
+  assert.equal(progressDelta("- 提案已记录。\n- 等待验收", "提案已记录", "等待验收"), "");
+  const entry = renderStructuredProgressEntry({
+    controller:"Codex", summary:["保留提案", "保留提案。"], trace:{changes:" "},
+    dispatch:{summary:"请核查结果"},
+  }, deckLabels.zh);
+  assert.doesNotMatch(entry, /ad-trace/);
+  assert.match(entry, /\[!ad-dispatch\]- 传达命令/);
+  const result = renderStructuredProgressEntry({
+    controller:"Codex", summary:["完成核验", "首次超时", "重试通过"], trace:{changes:"result.ts"},
+  }, deckLabels.zh);
+  assert.match(result, /\[!ad-trace\]- 执行细节[\s\S]*首次超时[\s\S]*重试通过[\s\S]*result.ts/);
+  assert.equal(result.split("完成核验").length, 2);
+});
+
+test("rebuildTaskIndexFromCards rebuilds SQLite tasks from Markdown cards while preserving runtime tables, and syncObsidianTaskNote preserves newer Markdown status and flags", async (t) => {
+  const { projectRoot, vault } = await makeProject(t);
+  const cardPath = syncObsidianTaskNote(taskId, projectRoot, vault)!;
+
+  // Add runtime rows (task_runs & notices) and ensure reindex leaves them intact.
+  const db = openDatabase(projectRoot);
+  try {
+    db.prepare(`
+      INSERT INTO task_runs (task_id, agent, status, started_at)
+      VALUES (?, 'codex', 'completed', ?)
+    `).run(taskId, createdAt);
+    db.prepare(`
+      INSERT INTO notices (recipient_agent, task_id, kind, message, created_at)
+      VALUES ('codex', ?, 'web_handoff', '{"from":"antigravity"}', ?)
+    `).run(taskId, createdAt);
+    db.prepare("UPDATE tasks SET status = 'queued', title = 'Drifted DB Title' WHERE id = ?").run(taskId);
+  } finally {
+    db.close();
+  }
+
+  // Edit the Markdown card on disk with a newer updated_at, in_progress, and blocked: true.
+  const newerIso = new Date(Date.parse(createdAt) + 120_000).toISOString();
+  let mdText = await readFile(cardPath, "utf8");
+  mdText = mdText
+    .replace(/^status:\s*.*$/m, "status: in_progress\nblocked: true")
+    .replace(/^updated_at:\s*.*$/m, `updated_at: ${newerIso}`);
+  await writeFile(cardPath, mdText, "utf8");
+
+  // syncObsidianTaskNote preserves newer Markdown status & blocked flag cleanly in 6-state YAML and updates SQLite.
+  syncObsidianTaskNote(taskId, projectRoot, vault);
+  const afterSyncMd = await readFile(cardPath, "utf8");
+  assert.match(afterSyncMd, /^status:\s*in_progress$/m);
+  assert.match(afterSyncMd, /^blocked:\s*true$/m);
+
+  // Add a coordinator hub (must be skipped) and a Markdown-only card (must be inserted).
+  await mkdir(join(vault, "项目", "Demo"), { recursive: true });
+  await writeFile(
+    join(vault, "项目", "Demo", "ad-dm_Demo.md"),
+    "---\nad_type: project_hub\ncode: ad-dm\nproject: Demo\ntitle: Demo Hub\n---\n# Demo\n",
+    "utf8",
+  );
+  await writeFile(
+    join(vault, "其他任务", "ad-md01_Markdown_Only.md"),
+    `---\ncode: ad-md01\nsource: python\ntask_id: md-only-1\ntitle: Markdown Only Task\nstatus: deferred\nagent: dsh\nupdated_at: ${newerIso}\n---\n# Task\n`,
+    "utf8",
+  );
+
+  // Simulate SQLite drift again and run rebuildTaskIndexFromCards (with newer Markdown timestamp).
+  const db2 = openDatabase(projectRoot);
+  try {
+    db2.prepare("UPDATE tasks SET status = 'queued' WHERE id = ?").run(taskId);
+  } finally {
+    db2.close();
+  }
+  const evenNewerIso = new Date(Date.parse(newerIso) + 60_000).toISOString();
+  await writeFile(
+    cardPath,
+    afterSyncMd
+      .replace(/^status:\s*in_progress$/m, "status: completed")
+      .replace(/^updated_at:\s*.*$/m, `updated_at: ${evenNewerIso}`),
+    "utf8",
+  );
+
+  const reindex = rebuildTaskIndexFromCards(projectRoot, vault);
+  assert.ok(reindex.scanned >= 3);
+  assert.ok(reindex.inserted >= 1);
+  assert.ok(reindex.updated >= 1);
+  assert.ok(reindex.skipped >= 1);
+
+  const db3 = openDatabase(projectRoot);
+  try {
+    const primaryRow = db3.prepare("SELECT status FROM tasks WHERE id = ?").get(taskId) as { status: string };
+    const mdOnlyRow = db3.prepare("SELECT status, agent, title FROM tasks WHERE id = 'md-only-1'").get() as { status: string; agent: string; title: string };
+    const runCount = (db3.prepare("SELECT COUNT(*) AS cnt FROM task_runs WHERE task_id = ?").get(taskId) as { cnt: number }).cnt;
+    const noticeCount = (db3.prepare("SELECT COUNT(*) AS cnt FROM notices WHERE task_id = ?").get(taskId) as { cnt: number }).cnt;
+    assert.equal(primaryRow.status, "completed");
+    assert.equal(mdOnlyRow.status, "deferred");
+    assert.equal(mdOnlyRow.agent, "dsh");
+    assert.equal(runCount, 1);
+    assert.equal(noticeCount, 1);
+  } finally {
+    db3.close();
+  }
 });

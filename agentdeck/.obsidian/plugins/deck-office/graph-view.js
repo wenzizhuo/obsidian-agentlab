@@ -11,6 +11,8 @@
 
 const AGENTDECK_GRAPH_TYPE = 'agentdeck-graph';
 const { INBOX_COLOR, INBOX_FILTER_KEY, rotateBeltPosition, resolveGraphNode } = require('./graph-layout.js');
+const { createHoverController } = require('./graph-hover.js');
+const starTree = require('./graph-startree.js');
 
 const PRESETS = ['all', '24h', '7d', '30d', '120d', '360d', 'custom'];
 const TIME_FIELDS = ['updated_at', 'created_at'];
@@ -24,12 +26,12 @@ const ZOOM_MIN = 0.18;
 const ZOOM_MAX = 4.5;
 const DEBOUNCE_MS = 350;
 const MAX_DPR = 3;
-const CLOSED_ALPHA = 0.66;
+const CLOSED_ALPHA = starTree.STARTREE_CONFIG.closedBrightness;
 const LABEL_TIERS = [
-  { priority: 1000, weight: '600', brightness: 0.94 },
-  { priority: 600, size: 10.2, weight: '500', brightness: 0.86, fade: [1.15, 1.55] },
-  { priority: 200, size: 9.4, weight: '400', brightness: 0.74, fade: [1.80, 2.40] },
-  { priority: 0, size: 9.0, weight: '400', brightness: 0.68, fade: [2.45, 3.20] }
+  { priority: 1000, weight: String(starTree.STARTREE_CONFIG.titleWeight), brightness: starTree.STARTREE_CONFIG.labelBrightness },
+  { priority: 600, size: 11.2, weight: '500', brightness: 0.90, fade: [1.24, 1.55] },
+  { priority: 200, size: 10.4, weight: '400', brightness: 0.84, fade: [1.80, 2.20] },
+  { priority: 0, size: 10.0, weight: '400', brightness: 0.78, fade: [2.35, 2.75] }
 ];
 const LABEL_FOCUS = {
   hovered: 4, selected: 3, ancestor: 2, child: 1
@@ -173,6 +175,18 @@ function parseColor(value) {
     };
   }
   return null;
+}
+
+// Preserve the project hue. Thin strokes need more contrast than solid nodes.
+function projectRingColor(color, dark, emphasis = 0) {
+  const rgb = parseColor(color);
+  if (!rgb) return dark ? '#c0c9d0' : '#475460';
+  const y = .2126 * rgb.r + .7152 * rgb.g + .0722 * rgb.b;
+  const target = dark ? 161 + emphasis : 105 - emphasis;
+  const end = dark ? 255 : 0;
+  const amount = y === end ? 0 : clamp((target - y) / (end - y), 0, 1);
+  const channel = value => Math.round(value + (end - value) * amount);
+  return 'rgb(' + [rgb.r, rgb.g, rgb.b].map(channel).join(', ') + ')';
 }
 
 function withAlpha(color, alpha) {
@@ -383,7 +397,7 @@ function readGraphTheme(contentEl) {
     border: '#3a3a3a',
     text: '#dcddde',
     muted: '#9a9a9a',
-    accent: '#7c8cf8',
+    accent: '#a9b6c0',
     font: 'sans-serif'
   };
   let style = null;
@@ -403,21 +417,24 @@ function readGraphTheme(contentEl) {
     }
     return value || fallback[key];
   };
+  const dark = isDarkGraphTheme(contentEl?.ownerDocument);
+  const stTheme = dark ? starTree.STARTREE_THEMES.dark : starTree.STARTREE_THEMES.light;
   const theme = {
-    bg: read('--background-primary', 'bg'),
+    bg: stTheme.bg,
+    bgEdge: stTheme.bgEdge,
     panel: read('--background-secondary', 'panel'),
-    border: read('--background-modifier-border', 'border'),
-    text: read('--text-normal', 'text'),
-    muted: read('--text-muted', 'muted'),
-    accent: read('--interactive-accent', 'accent'),
-    font: 'sans-serif'
+    border: stTheme.border,
+    text: stTheme.text,
+    muted: stTheme.muted,
+    accent: stTheme.accent,
+    font: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
+    dark
   };
   try {
     if (style && style.fontFamily) theme.font = style.fontFamily;
   } catch (err) {
     /* keep fallback */
   }
-  theme.dark = isDarkGraphTheme(contentEl?.ownerDocument);
   return theme;
 }
 
@@ -480,6 +497,17 @@ function graphLabelOverlaps(rect, accepted, gapX = 6, gapY = 4) {
     rect.top < other.bottom + gapY && rect.bottom > other.top - gapY);
 }
 
+function buildStarTreeColors(styles, theme, dark) {
+  const colors = Object.create(null);
+  if (!styles) return colors;
+  for (const id of Object.keys(styles)) {
+    const node = styles[id];
+    if (!node) continue;
+    colors[id] = starTree.resolveStarTreeColor(node.color || theme.accent, dark);
+  }
+  return colors;
+}
+
 /* ------------------------------------------------------------------ */
 /* View factory                                                        */
 /* ------------------------------------------------------------------ */
@@ -521,7 +549,9 @@ function createGraphViewClass(deps) {
       this.dpr = 1;
 
       this.hoveredId = null;
+      this.hoverStage = 0;
       this.selectedId = null;
+      this.pointerScreen = null;
       this.drag = null;
       this.galaxyDragOffset = null;
       this.pointerId = null;
@@ -530,7 +560,28 @@ function createGraphViewClass(deps) {
       this.transition = null;
       this.rafId = 0;
       this.camRafId = 0;
+      this.starAnimRafId = 0;
       this.minZoom = ZOOM_MIN;
+
+      // StarTree sprites, hysteresis LOD, stats & smooth H2/H4 hover animations
+      this.starTreeSprites = new starTree.SpriteCache(192);
+      this.projectStats = new Map();
+      this.calloutAnchorCache = new Map();
+      this.tierVisible = { 1: false, 2: false, 3: false };
+      this.focusAnim = {
+        active: false, startMs: 0, fromDim: 0, toDim: 0,
+        fromWeights: new Map(), toWeights: new Map(), curDim: 0, curWeights: new Map()
+      };
+      this.calloutAnim = {
+        active: false, nodeId: null, startMs: 0,
+        fromLine: 0, toLine: 0, curLine: 0, fromText: 0, toText: 0, curText: 0
+      };
+      this.hoverMicroAnim = { active: false, nodeId: null, startMs: 0, from: 0, to: 0, cur: 0 };
+      this._syncedFocusAnchor = null;
+      this._syncedCalloutAnchor = null;
+      this.hoverCtrl = createHoverController({
+        onChange: (st) => this.onHoverStateChange(st)
+      });
 
       // Live drag physics and ambient animation.
       this.liveNodes = null;
@@ -577,6 +628,13 @@ function createGraphViewClass(deps) {
       this.fitBtn = null;
       this.emptyEl = null;
       this.presetButtons = [];
+      this.detailEl = null;
+      this.detailAccentEl = null;
+      this.detailTitleEl = null;
+      this.detailPathEl = null;
+      this.detailCodeEl = null;
+      this.detailStatusEl = null;
+      this.windowBlur = null;
     }
 
     /* ---------------- Obsidian view metadata ---------------- */
@@ -655,7 +713,7 @@ function createGraphViewClass(deps) {
     }
 
     hasCustomProjectPositions() {
-      return Object.keys(this.projectPositions).length > 0;
+      return Object.keys(this.projectPositions || {}).length > 0;
     }
 
     saveProjectPositions() {
@@ -834,6 +892,31 @@ function createGraphViewClass(deps) {
       stage.appendChild(empty);
       this.emptyEl = empty;
 
+      const detail = makeEl(doc, 'div', 'ad-graph-detail');
+      detail.hidden = true;
+      detail.setAttribute('aria-live', 'polite');
+      const detailAccent = makeEl(doc, 'span', 'ad-graph-detail-accent');
+      const detailBody = makeEl(doc, 'div', 'ad-graph-detail-body');
+      const detailTitle = makeEl(doc, 'div', 'ad-graph-detail-title');
+      const detailMeta = makeEl(doc, 'div', 'ad-graph-detail-meta');
+      const detailPath = makeEl(doc, 'span', 'ad-graph-detail-path');
+      const detailCode = makeEl(doc, 'span', 'ad-graph-detail-code');
+      const detailStatus = makeEl(doc, 'span', 'ad-graph-detail-status');
+      detailMeta.appendChild(detailPath);
+      detailMeta.appendChild(detailCode);
+      detailMeta.appendChild(detailStatus);
+      detailBody.appendChild(detailTitle);
+      detailBody.appendChild(detailMeta);
+      detail.appendChild(detailAccent);
+      detail.appendChild(detailBody);
+      stage.appendChild(detail);
+      this.detailEl = detail;
+      this.detailAccentEl = detailAccent;
+      this.detailTitleEl = detailTitle;
+      this.detailPathEl = detailPath;
+      this.detailCodeEl = detailCode;
+      this.detailStatusEl = detailStatus;
+
       stage.appendChild(controls);
       root.appendChild(stage);
       this.stageEl = stage;
@@ -870,8 +953,10 @@ function createGraphViewClass(deps) {
       canvas.style.cursor = 'grab';
 
       this.windowResize = () => this.resize();
+      this.windowBlur = () => this.hoverCtrl?.resetImmediate();
       if (typeof window !== 'undefined' && window.addEventListener) {
         window.addEventListener('resize', this.windowResize);
+        window.addEventListener('blur', this.windowBlur);
       }
     }
 
@@ -886,10 +971,12 @@ function createGraphViewClass(deps) {
         canvas.removeEventListener('pointerleave', this.handlers.pointerleave);
       }
       this.handlers = null;
-      if (this.windowResize && typeof window !== 'undefined' && window.removeEventListener) {
-        window.removeEventListener('resize', this.windowResize);
+      if (typeof window !== 'undefined' && window.removeEventListener) {
+        if (this.windowResize) window.removeEventListener('resize', this.windowResize);
+        if (this.windowBlur) window.removeEventListener('blur', this.windowBlur);
       }
       this.windowResize = null;
+      this.windowBlur = null;
     }
 
     /* ---------------- filter controls ---------------- */
@@ -1043,7 +1130,9 @@ function createGraphViewClass(deps) {
 
       const target = this.current?.nodes[targetId];
       this.selectedId = target?.id || null;
+      this.hoverCtrl?.resetImmediate();
       this.hoveredId = null;
+      this.hoverStage = 0;
       this.fitToBounds(this.current?.bounds, true);
       if (target && target.kind !== 'project_hub') {
         const camera = { x: target.x, y: target.y, zoom: clamp(16 / target.r, this.baseFitZoom || ZOOM_MIN, ZOOM_MAX) };
@@ -1149,6 +1238,7 @@ function createGraphViewClass(deps) {
       let topology = null;
       try {
         topology = engine.buildGraphTopology(items, {
+          ...engine.historyOptions(this.plugin?.settings, 'graph'),
           preset: this.graphPreset,
           lang: this.lang,
           dbTasksByPath: this.dbTasksByPath,
@@ -1166,6 +1256,12 @@ function createGraphViewClass(deps) {
         filtered = engine.applyTimeFilter(topology, this.filterOptions());
       } catch (err) {
         filtered = null;
+      }
+      // Show explicit associations on focus without changing primary layout or local neighborhoods.
+      if (filtered?.visibleNodeIds && topology.lateralEdges) {
+        const ids = filtered.visibleNodeIds;
+        const related = topology.lateralEdges.filter(e => e.relation === 'related' && ids.has(e.source) && ids.has(e.target));
+        if (related.length) filtered = { ...filtered, visibleLateralEdges: [...filtered.visibleLateralEdges, ...related] };
       }
       this.filtered = filtered;
 
@@ -1194,6 +1290,9 @@ function createGraphViewClass(deps) {
       const prevSelectedId = this.selectedId;
       const prevFadingAnchorId = this.transition && this.transition.fadingAnchorId ? this.transition.fadingAnchorId : null;
       this.current = next;
+      this.projectStats = starTree.computeProjectStats(next);
+      this.calloutAnchorCache.clear();
+      this.hoverCtrl?.syncVisibleNodes(next.nodes);
       // A brand-new layout invalidates any in-flight drag physics.
       this.cancelPhysics();
 
@@ -1270,6 +1369,8 @@ function createGraphViewClass(deps) {
 
       if (changed && this.current) {
         this.themeCache = null;
+        this.calloutAnchorCache.clear();
+        this.hoverCtrl?.resetImmediate();
         this.relayout(false);
       } else {
         this.draw();
@@ -1292,8 +1393,10 @@ function createGraphViewClass(deps) {
       const height = this.height || 620;
       const padX = Math.min(80, width * 0.1);
       const padY = Math.min(80, height * 0.12);
-      const cx = Number.isFinite(bounds.cx) ? bounds.cx : 0;
-      const cy = Number.isFinite(bounds.cy) ? bounds.cy : 0;
+      // A saved world origin can sit far off center. Only move the camera.
+      const custom = bounds === this.current?.bounds && this.hasCustomProjectPositions();
+      const cx = custom ? (bounds.minX + bounds.maxX) / 2 : (bounds.cx || 0);
+      const cy = custom ? (bounds.minY + bounds.maxY) / 2 : (bounds.cy || 0);
       let halfX = Math.max(
         1,
         Math.abs((bounds.minX || 0) - cx),
@@ -1689,18 +1792,24 @@ function createGraphViewClass(deps) {
       }
     }
 
-    /** Lightweight ambient pulse for breathing `in_progress` rings. */
+    // Compatibility query for lifecycle consumers. Does not schedule work.
     hasPulsingNodes() {
       const map = this.posMap || {};
       const styles = this.styleNodes || {};
       for (const id of Object.keys(map)) {
         const node = styles[id];
         if (!node) continue;
-        if (node.status !== 'in_progress' && node.status !== 'running') continue;
+        if (!node.activity || node.activity === 'open' || node.bridge || node.historical) continue;
         const alpha = map[id] && map[id].alpha === undefined ? 1 : (map[id] ? map[id].alpha : 0);
         if (alpha > 0.05) return true;
       }
       return false;
+    }
+
+    // Status glyphs are static. Only animate the Inbox belt briefly after input.
+    wakeBelt() {
+      this.beltUntil = Date.now() + 1250;
+      this.startPulseLoop();
     }
 
     startPulseLoop() {
@@ -1709,7 +1818,8 @@ function createGraphViewClass(deps) {
         this.beltSpeedFactor = 0;
         return;
       }
-      if (!this.inboxBelt() && !this.hasPulsingNodes()) return;
+      if (!this.inboxBelt() || (this.beltUntil && Date.now() >= this.beltUntil)) return;
+      this.beltUntil ??= Date.now() + 1250;
       const raf = this.raf();
       this.pulseActive = true;
       const step = (nowMs) => {
@@ -1721,13 +1831,18 @@ function createGraphViewClass(deps) {
           return;
         }
         const belt = this.inboxBelt();
-        if (!belt && !this.hasPulsingNodes()) {
+        if (!belt || Date.now() >= this.beltUntil || this.canvas.isConnected === false ||
+            this.canvas.closest?.('.workspace-leaf')?.offsetParent === null) {
           this.cancelPulse();
           return;
         }
         const previousAngle = this.beltAngle;
         this.tickBelt(nowMs, belt);
-        if (!belt || this.beltAngle !== previousAngle || this.hasPulsingNodes()) this.draw();
+        if (this.beltAngle !== previousAngle &&
+            (this.lastAmbientFrame == null || nowMs - this.lastAmbientFrame >= 32 || !this.beltSpeedFactor)) {
+          this.lastAmbientFrame = nowMs;
+          this.draw();
+        }
         if (this.pulseActive) this.pulseRafId = raf(step);
       };
       this.pulseRafId = raf(step);
@@ -1753,6 +1868,7 @@ function createGraphViewClass(deps) {
     }
 
     onWheel(event) {
+      this.wakeBelt();
       if (!this.canvas) return;
       event.preventDefault();
       const point = this.localPoint(event);
@@ -1765,6 +1881,8 @@ function createGraphViewClass(deps) {
       this.camera.zoom = zoom;
       this.camera.x = wx - (point.x - this.width / 2) / zoom;
       this.camera.y = wy - (point.y - this.height / 2) / zoom;
+      this.calloutAnchorCache?.clear();
+      this.hoverCtrl?.resetImmediate();
       this.draw();
     }
 
@@ -1803,8 +1921,10 @@ function createGraphViewClass(deps) {
     }
 
     onPointerMove(event) {
+      this.wakeBelt();
       if (!this.canvas) return;
       const point = this.localPoint(event);
+      this.pointerScreen = point;
       if (this.drag && this.drag.id === event.pointerId) {
         const dx = point.x - this.drag.lastX;
         const dy = point.y - this.drag.lastY;
@@ -1814,6 +1934,7 @@ function createGraphViewClass(deps) {
 
         if (this.drag.galaxyId) {
           if (Math.hypot(point.x - this.drag.startX, point.y - this.drag.startY) > 4 || this.drag.mode === 'galaxy') {
+            this.hoverCtrl?.resetImmediate();
             if (this.drag.mode !== 'galaxy') {
               this.cancelCamera();
               this.cancelPhysics();
@@ -1833,6 +1954,7 @@ function createGraphViewClass(deps) {
         // Node grab: never pan the camera while pointer started on a node.
         if (this.drag.dragNodeId) {
           if (this.drag.moved > 4) {
+            this.hoverCtrl?.resetImmediate();
             this.cancelCamera();
             if (this.transition || this.drag.mode !== 'node' || !this.liveNodes) {
               const snap = this.transition && this.snapshotCurrentLayout();
@@ -1864,6 +1986,7 @@ function createGraphViewClass(deps) {
         }
 
         if (this.drag.moved > 0.5) {
+          this.hoverCtrl?.resetImmediate();
           this.cancelCamera();
           this.camera.x -= dx / this.camera.zoom;
           this.camera.y -= dy / this.camera.zoom;
@@ -1873,10 +1996,16 @@ function createGraphViewClass(deps) {
       }
       const id = this.hitTest(point.x, point.y);
       const nextHover = id || null;
-      const changed = nextHover !== this.hoveredId;
-      this.hoveredId = nextHover;
       this.canvas.style.cursor = nextHover ? 'pointer' : 'grab';
-      if (changed) this.draw();
+      if (this.hoverCtrl) {
+        this.hoverCtrl.setProgressive(!this.reducedMotion());
+        this.hoverCtrl.pointerMove(nextHover);
+      } else {
+        const changed = nextHover !== this.hoveredId;
+        this.hoveredId = nextHover;
+        this.hoverStage = nextHover ? 4 : 0;
+        if (changed) this.draw();
+      }
     }
 
     onPointerUp(event) {
@@ -1915,6 +2044,10 @@ function createGraphViewClass(deps) {
       }
       this.drag = null;
       this.galaxyDragOffset = null;
+      if (event.type === 'pointercancel') {
+        this.hoverCtrl?.resetImmediate();
+        return;
+      }
       if (!drag) return;
       if (drag.mode === 'galaxy') {
         this.draw();
@@ -1930,11 +2063,13 @@ function createGraphViewClass(deps) {
         return;
       }
       const point = this.localPoint(event);
-      if (event.type === 'pointercancel' || drag.moved > 4 ||
+      if (drag.moved > 4 ||
           Math.hypot(point.x - drag.startX, point.y - drag.startY) > 4) return;
       const id = this.hitTest(point.x, point.y);
       if (!id) {
         this.selectedId = null;
+        this.hoverCtrl?.resetImmediate();
+        this.updateDetailCard();
         this.draw();
         return;
       }
@@ -1957,9 +2092,14 @@ function createGraphViewClass(deps) {
 
     onPointerLeave() {
       if (this.drag) return;
+      if (this.canvas) this.canvas.style.cursor = 'grab';
+      if (this.hoverCtrl) {
+        this.hoverCtrl.pointerLeave();
+        return;
+      }
       if (this.hoveredId === null) return;
       this.hoveredId = null;
-      if (this.canvas) this.canvas.style.cursor = 'grab';
+      this.hoverStage = 0;
       this.draw();
     }
 
@@ -1971,7 +2111,8 @@ function createGraphViewClass(deps) {
 
     hitTest(screenX, screenY) {
       const map = this.posMap || {};
-      const zoom = this.camera.zoom;
+      const styles = this.styleNodes || {};
+      const zoom = this.camera.zoom || 1;
       const wx = this.worldX(screenX);
       const wy = this.worldY(screenY);
       const tolerance = 4 / zoom;
@@ -1981,7 +2122,11 @@ function createGraphViewClass(deps) {
         const pos = map[id];
         if (!pos) continue;
         if ((pos.alpha === undefined ? 1 : pos.alpha) <= 0.05) continue;
-        const radius = Math.max(2.5, pos.r || 0) + tolerance;
+        const styleNode = styles[id];
+        const vr = styleNode
+          ? starTree.nodeVisualRadius(styleNode, zoom, undefined, pos.r)
+          : Math.max(2.5, pos.r || 0);
+        const radius = vr + tolerance;
         const dx = wx - pos.x;
         const dy = wy - pos.y;
         const distance = Math.sqrt(dx * dx + dy * dy);
@@ -2033,10 +2178,315 @@ function createGraphViewClass(deps) {
       if (ws.revealLeaf) await ws.revealLeaf(leaf);
     }
 
-    /* ---------------- theme ---------------- */
+    /* ---------------- theme & StarTree animations ---------------- */
 
     theme() {
-      return this.themeCache ||= readGraphTheme(this.contentEl);
+      const next = readGraphTheme(this.contentEl);
+      if (this.themeCache && this.themeCache.dark !== next.dark) {
+        this.starTreeSprites?.clear();
+      }
+      return (this.themeCache = next);
+    }
+
+    effectiveHoverAnchors() {
+      const liveCtrl = Boolean(this.hoverCtrl && this.hoverCtrl.hoveredId && this.hoverCtrl.hoveredId === this.hoveredId);
+      const hoverFocus = liveCtrl ? ((this.hoverStage || 0) >= 2 ? this.hoveredId : null) : (this.hoveredId || null);
+      const hoverCallout = liveCtrl ? ((this.hoverStage || 0) >= 3 ? this.hoveredId : null) : (this.hoveredId || null);
+      return {
+        hoverFocusId: hoverFocus,
+        focusAnchorId: hoverFocus || this.selectedId || null,
+        calloutAnchorId: hoverCallout || this.selectedId || null
+      };
+    }
+
+    recomputeStarFocusTargets(instant = false, anchorId = null) {
+      const layout = this.current;
+      const fa = this.focusAnim ||= {
+        active: false, startMs: 0, fromDim: 0, toDim: 0,
+        fromWeights: new Map(), toWeights: new Map(), curDim: 0, curWeights: new Map()
+      };
+      const toWeights = new Map();
+      let toDim = 0;
+
+      if (layout && anchorId && layout.nodes && layout.nodes[anchorId]) {
+        toDim = 1;
+        const node = layout.nodes[anchorId];
+        if (node.kind === 'project_hub' || node.kind === 'dashboard') {
+          for (const id of Object.keys(layout.nodes)) {
+            const n = layout.nodes[id];
+            if (id === anchorId) toWeights.set(id, 1.0);
+            else if (n.project === node.project) toWeights.set(id, starTree.isSubHub(n) ? 0.94 : 0.80);
+          }
+        } else {
+          const { parentOf, childrenOf } = indexPrimaryEdges(layout.primaryEdges || []);
+          toWeights.set(anchorId, 1.0);
+          let cursor = anchorId;
+          let step = 1;
+          const guard = new Set([anchorId]);
+          while (parentOf.has(cursor)) {
+            const pid = parentOf.get(cursor);
+            if (guard.has(pid)) break;
+            guard.add(pid);
+            toWeights.set(pid, Math.max(toWeights.get(pid) || 0, clamp(0.96 - step * 0.04, 0.78, 0.96)));
+            const kind = layout.nodes[pid]?.kind;
+            if (kind === 'project_hub' || kind === 'dashboard') break;
+            cursor = pid;
+            step += 1;
+          }
+          for (const cid of childrenOf.get(anchorId) || []) {
+            if (layout.nodes[cid]) toWeights.set(cid, 0.86);
+          }
+          for (const le of layout.lateralEdges || []) {
+            if (le.source === anchorId && layout.nodes[le.target]) {
+              toWeights.set(le.target, Math.max(toWeights.get(le.target) || 0, 0.78));
+            } else if (le.target === anchorId && layout.nodes[le.source]) {
+              toWeights.set(le.source, Math.max(toWeights.get(le.source) || 0, 0.78));
+            }
+          }
+        }
+      }
+
+      this._syncedFocusAnchor = anchorId || null;
+      if (instant) {
+        this.focusAnim = {
+          active: false, startMs: 0, fromDim: toDim, toDim,
+          fromWeights: new Map(toWeights), toWeights, curDim: toDim, curWeights: new Map(toWeights)
+        };
+      } else {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        this.focusAnim = {
+          active: true, startMs: now,
+          fromDim: fa.curDim, toDim,
+          fromWeights: new Map(fa.curWeights), toWeights,
+          curDim: fa.curDim, curWeights: new Map(fa.curWeights)
+        };
+      }
+    }
+
+    onHoverStateChange(st) {
+      const prevHover = this.hoveredId;
+      const prevStage = this.hoverStage || 0;
+      this.hoveredId = st.hoveredId;
+      this.hoverStage = st.stage || 0;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const instant = this.reducedMotion() || !this.canvas;
+
+      const micro = this.hoverMicroAnim ||= { active: false, nodeId: null, startMs: 0, from: 0, to: 0, cur: 0 };
+      const microTarget = this.hoveredId || this.selectedId;
+      if (prevHover !== this.hoveredId || prevStage !== this.hoverStage) {
+        if (instant) {
+          this.hoverMicroAnim = {
+            active: false, nodeId: microTarget, startMs: 0,
+            from: microTarget ? 1 : 0, to: microTarget ? 1 : 0, cur: microTarget ? 1 : 0
+          };
+        } else {
+          this.hoverMicroAnim = {
+            active: true,
+            nodeId: microTarget || micro.nodeId,
+            startMs: now,
+            from: microTarget ? (prevHover !== this.hoveredId ? 0.15 : micro.cur) : micro.cur,
+            to: microTarget ? 1 : 0,
+            cur: micro.cur
+          };
+        }
+      }
+
+      const { focusAnchorId, calloutAnchorId } = this.effectiveHoverAnchors();
+      if (focusAnchorId !== this._syncedFocusAnchor) {
+        this.recomputeStarFocusTargets(instant, focusAnchorId);
+      }
+
+      const ca = this.calloutAnim ||= {
+        active: false, nodeId: null, startMs: 0,
+        fromLine: 0, toLine: 0, curLine: 0, fromText: 0, toText: 0, curText: 0
+      };
+      if (calloutAnchorId !== ca.nodeId || (calloutAnchorId && ca.toLine === 0)) {
+        if (instant) {
+          this.calloutAnim = {
+            active: false, nodeId: calloutAnchorId, startMs: 0,
+            fromLine: calloutAnchorId ? 1 : 0, toLine: calloutAnchorId ? 1 : 0, curLine: calloutAnchorId ? 1 : 0,
+            fromText: calloutAnchorId ? 1 : 0, toText: calloutAnchorId ? 1 : 0, curText: calloutAnchorId ? 1 : 0
+          };
+        } else {
+          this.calloutAnim = {
+            active: Boolean(calloutAnchorId || ca.curLine > 0.02),
+            nodeId: calloutAnchorId || ca.nodeId,
+            startMs: now,
+            fromLine: calloutAnchorId ? 0 : ca.curLine,
+            toLine: calloutAnchorId ? 1 : 0,
+            curLine: calloutAnchorId ? 0 : ca.curLine,
+            fromText: calloutAnchorId ? 0 : ca.curText,
+            toText: calloutAnchorId ? 1 : 0,
+            curText: calloutAnchorId ? 0 : ca.curText
+          };
+        }
+        this._syncedCalloutAnchor = calloutAnchorId;
+      }
+
+      this.updateDetailCard();
+      if (this.canvas) {
+        this.draw();
+        if (!instant && (this.hoverMicroAnim.active || this.focusAnim.active || this.calloutAnim.active)) {
+          this.startStarAnimLoop();
+        }
+      }
+    }
+
+    startStarAnimLoop() {
+      if (this.starAnimRafId || !this.canvas) return;
+      const raf = this.raf();
+      const step = (nowMs) => {
+        this.starAnimRafId = 0;
+        const now = Number.isFinite(nowMs) ? nowMs : (typeof performance !== 'undefined' ? performance.now() : Date.now());
+        let active = false;
+
+        if (this.hoverMicroAnim?.active) {
+          const t = clamp((now - this.hoverMicroAnim.startMs) / starTree.STARTREE_CONFIG.hoverMicroMs, 0, 1);
+          this.hoverMicroAnim.cur = lerp(this.hoverMicroAnim.from, this.hoverMicroAnim.to, easeOut(t));
+          if (t >= 1) {
+            this.hoverMicroAnim.active = false;
+            if (this.hoverMicroAnim.to === 0) this.hoverMicroAnim.nodeId = null;
+          } else {
+            active = true;
+          }
+        }
+
+        if (this.focusAnim?.active) {
+          const t = clamp((now - this.focusAnim.startMs) / starTree.STARTREE_CONFIG.focusAnimMs, 0, 1);
+          const k = easeOut(t);
+          this.focusAnim.curDim = lerp(this.focusAnim.fromDim, this.focusAnim.toDim, k);
+          const cur = new Map();
+          const keys = new Set([...this.focusAnim.fromWeights.keys(), ...this.focusAnim.toWeights.keys()]);
+          for (const id of keys) {
+            const v = lerp(this.focusAnim.fromWeights.get(id) || 0, this.focusAnim.toWeights.get(id) || 0, k);
+            if (v > 0.01) cur.set(id, v);
+          }
+          this.focusAnim.curWeights = cur;
+          if (t >= 1) this.focusAnim.active = false;
+          else active = true;
+        }
+
+        if (this.calloutAnim?.active) {
+          const t = clamp((now - this.calloutAnim.startMs) / starTree.STARTREE_CONFIG.calloutAnimMs, 0, 1);
+          const kLine = easeOut(clamp(t * 1.25, 0, 1));
+          const kText = easeOut(clamp((t - 0.15) / 0.85, 0, 1));
+          this.calloutAnim.curLine = lerp(this.calloutAnim.fromLine, this.calloutAnim.toLine, kLine);
+          this.calloutAnim.curText = lerp(this.calloutAnim.fromText, this.calloutAnim.toText, kText);
+          if (t >= 1) {
+            this.calloutAnim.active = false;
+            if (this.calloutAnim.toLine === 0) this.calloutAnim.nodeId = null;
+          } else {
+            active = true;
+          }
+        }
+
+        this.draw();
+        if (active && this.canvas) {
+          this.starAnimRafId = raf(step);
+        }
+      };
+      this.starAnimRafId = raf(step);
+    }
+
+    cancelStarAnim() {
+      if (this.starAnimRafId) {
+        const cancel = this.caf();
+        cancel(this.starAnimRafId);
+        this.starAnimRafId = 0;
+      }
+    }
+
+    formatDetailStatus(node) {
+      const en = this.lang === 'en';
+      if (node.kind === 'project_hub' || node.kind === 'dashboard') {
+        const stats = this.projectStats?.get(node.project);
+        if (!stats) return en ? 'Project Hub' : '项目中心';
+        return starTree.projectSummary(stats, en);
+      }
+      if (starTree.failedTask(node)) return en ? 'Failed / Issue' : '异常';
+      if (starTree.pendingReview(node)) return en ? 'Awaiting Review' : '已完成待验收';
+      if (node.activity === 'async') return en ? 'External Running' : '外部运行';
+      if (node.activity === 'in_progress') return en ? 'In Progress' : '进行中';
+      if (node.activity === 'attention') {
+        if (node.status === 'blocked') return en ? 'Blocked' : '阻塞';
+        return en ? 'Needs Attention' : '待处理';
+      }
+      if (node.activity === 'open') return en ? 'Not Started' : '待开始';
+      if (node.status === 'completed') {
+        return node.reviewStatus === 'passed' ? (en ? 'Closed' : '已结案') : (en ? 'Awaiting Review' : '已完成待验收');
+      }
+      if (node.status === 'closed') return en ? 'Closed' : '已结案';
+      if (node.status === 'cancelled') return en ? 'Cancelled' : '已取消';
+      if (node.status === 'deferred') return en ? 'Deferred' : '暂缓';
+      if (starTree.isFailureStatus(node.status, node.activity)) return en ? 'Failed / Issue' : '异常';
+      return starTree.cleanTextValue(node.status) || (en ? 'Task' : '任务');
+    }
+
+    updateDetailCard() {
+      const el = this.detailEl;
+      if (!el) return;
+      const liveCtrl = Boolean(this.hoverCtrl && this.hoverCtrl.hoveredId && this.hoverCtrl.hoveredId === this.hoveredId);
+      const showId = !this.drag && (this.selectedId || (liveCtrl ? ((this.hoverStage || 0) >= 4 ? this.hoveredId : null) : this.hoveredId));
+      const layout = this.current;
+      const node = showId && layout?.nodes ? layout.nodes[showId] : null;
+      if (!node) {
+        el.hidden = true;
+        return;
+      }
+      const theme = this.theme();
+      const dark = theme.dark !== false;
+      const color = starTree.resolveStarTreeColor(node.color || theme.accent, dark);
+      const titleText = starTree.cleanTextValue(node.title) || starTree.cleanTextValue(node.label) || starTree.cleanTextValue(node.project) || starTree.cleanTextValue(node.code);
+      if (!titleText) {
+        el.hidden = true;
+        return;
+      }
+
+      const chain = [];
+      let cur = node;
+      const guard = new Set([node.id]);
+      while (cur && cur.parentId && layout.nodes[cur.parentId] && !guard.has(cur.parentId)) {
+        cur = layout.nodes[cur.parentId];
+        guard.add(cur.id);
+        chain.unshift(cur.kind === 'project_hub' ? (cur.project || cur.title) : (cur.code || cur.title));
+      }
+
+      if (this.detailAccentEl) this.detailAccentEl.style.background = color;
+      if (this.detailTitleEl) this.detailTitleEl.textContent = titleText;
+      if (this.detailPathEl) {
+        const fallback = node.project || (this.lang === 'en' ? 'Independent Task' : '外围独立任务');
+        this.detailPathEl.textContent = chain.length ? chain.join(' › ') : fallback;
+      }
+      if (this.detailCodeEl) {
+        const showCode = node.kind !== 'project_hub' ? starTree.cleanTextValue(node.code) : '';
+        this.detailCodeEl.textContent = showCode;
+        this.detailCodeEl.hidden = !showCode;
+      }
+      if (this.detailStatusEl) {
+        this.detailStatusEl.textContent = this.formatDetailStatus(node);
+      }
+      el.hidden = false;
+    }
+
+    getUiExcludeZones() {
+      const zones = [
+        { left: this.width - 310, top: 0, right: this.width, bottom: 56 }
+      ];
+      const stageRect = this.canvas?.getBoundingClientRect?.();
+      const addRect = (el, pad = 6) => {
+        if (!el || el.hidden || !stageRect || typeof el.getBoundingClientRect !== 'function') return;
+        const r = el.getBoundingClientRect();
+        if (!r || (!r.width && !r.height)) return;
+        zones.push({
+          left: r.left - stageRect.left - pad,
+          top: r.top - stageRect.top - pad,
+          right: r.right - stageRect.left + pad,
+          bottom: r.bottom - stageRect.top + pad
+        });
+      };
+      addRect(this.popoverEl, 8);
+      addRect(this.detailEl, 6);
+      return zones;
     }
 
     /* ---------------- focus set ---------------- */
@@ -2044,14 +2494,20 @@ function createGraphViewClass(deps) {
     focusSetFor() {
       this.focusAncestors.clear();
       this.focusDirectChildren.clear();
+      const { hoverFocusId } = this.effectiveHoverAnchors ? this.effectiveHoverAnchors() : { hoverFocusId: this.hoveredId };
       const roots = [];
-      if (this.hoveredId) roots.push(this.hoveredId);
-      if (this.selectedId && this.selectedId !== this.hoveredId) roots.push(this.selectedId);
+      if (hoverFocusId) roots.push(hoverFocusId);
+      if (this.selectedId && this.selectedId !== hoverFocusId) roots.push(this.selectedId);
       if (!roots.length) return null;
       const layout = this.current;
       if (!layout) return null;
 
-      const { parentOf, childrenOf } = indexPrimaryEdges(layout.primaryEdges);
+      let edgeIdx = this._edgeIndexCache;
+      if (!edgeIdx || edgeIdx.layout !== layout) {
+        edgeIdx = { layout, ...indexPrimaryEdges(layout.primaryEdges) };
+        this._edgeIndexCache = edgeIdx;
+      }
+      const { parentOf, childrenOf } = edgeIdx;
       const set = subtreeIds(childrenOf, roots);
       for (const root of roots) {
         for (const child of childrenOf.get(root) || []) this.focusDirectChildren.add(child);
@@ -2080,10 +2536,13 @@ function createGraphViewClass(deps) {
     buildPositions() {
       const layout = this.current;
       if (!layout || !layout.nodes) return { map: {}, styles: {} };
+      const stationary = !this.transition && !this.liveNodes && !this.galaxyDragOffset;
+      if (stationary && this.staticPositions?.layout === layout &&
+          this.staticPositions.angle === this.beltAngle) return this.staticPositions;
       const prevNodes = this.transition && this.transition.prev && this.transition.prev.nodes
         ? this.transition.prev.nodes
         : {};
-      const styles = Object.assign({}, prevNodes, layout.nodes);
+      const styles = this.transition ? Object.assign({}, prevNodes, layout.nodes) : layout.nodes;
 
       const transitioning = this.transition && this.transition.t < 1;
       let map = {};
@@ -2124,7 +2583,12 @@ function createGraphViewClass(deps) {
           pos.y = start.y + offset.dy;
         }
       }
+      if (stationary) this.staticPositions = { layout, angle: this.beltAngle, map, styles };
       return { map, styles };
+    }
+
+    buildColorMap(styles, theme, dark) {
+      return buildStarTreeColors(styles, theme, dark);
     }
 
     draw() {
@@ -2140,8 +2604,33 @@ function createGraphViewClass(deps) {
       const styles = built.styles;
       const layout = this.current;
       const theme = this.theme();
+      const dark = theme.dark !== false;
       const zoom = this.camera.zoom;
       const dpr = this.dpr || 1;
+
+      if (layout && (!this.projectStats || !this.projectStats.size)) {
+        this.projectStats = starTree.computeProjectStats(layout);
+      }
+
+      // Sync focus/callout state when set directly (e.g. unit tests or programmatic focus)
+      const { focusAnchorId, calloutAnchorId } = this.effectiveHoverAnchors();
+      if (focusAnchorId !== this._syncedFocusAnchor && !this.focusAnim?.active) {
+        this.recomputeStarFocusTargets(true, focusAnchorId);
+      }
+      if (calloutAnchorId !== this._syncedCalloutAnchor && !this.calloutAnim?.active) {
+        this.calloutAnim = {
+          active: false,
+          nodeId: calloutAnchorId,
+          startMs: 0,
+          fromLine: calloutAnchorId ? 1 : 0,
+          toLine: calloutAnchorId ? 1 : 0,
+          curLine: calloutAnchorId ? 1 : 0,
+          fromText: calloutAnchorId ? 1 : 0,
+          toText: calloutAnchorId ? 1 : 0,
+          curText: calloutAnchorId ? 1 : 0
+        };
+        this._syncedCalloutAnchor = calloutAnchorId;
+      }
 
       this.focusSet = this.focusSetFor();
       const focus = this.focusSet;
@@ -2150,10 +2639,10 @@ function createGraphViewClass(deps) {
       ctx.globalAlpha = 1;
       ctx.setLineDash([]);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = theme.bg;
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      starTree.drawStarTreeBackground(ctx, this.width, this.height, theme);
+
       ctx.translate(this.width / 2, this.height / 2);
       ctx.scale(zoom, zoom);
       ctx.translate(-this.camera.x, -this.camera.y);
@@ -2162,52 +2651,98 @@ function createGraphViewClass(deps) {
 
       if (!layout) return;
 
+      const margin = Math.max(120, 140 / Math.max(0.05, zoom));
+      const halfW = this.width / (2 * Math.max(0.05, zoom)) + margin;
+      const halfH = this.height / (2 * Math.max(0.05, zoom)) + margin;
+      const viewBounds = {
+        minX: this.camera.x - halfW,
+        maxX: this.camera.x + halfW,
+        minY: this.camera.y - halfH,
+        maxY: this.camera.y + halfH
+      };
+      const transitioning = Boolean(this.transition && this.transition.t < 1);
+      const cHit = !transitioning && this._starColorCache;
+      if (cHit && cHit.layout === layout && cHit.dark === dark && cHit.accent === theme.accent) {
+        this._frameColors = cHit.colors;
+      } else {
+        const builtColors = buildStarTreeColors(styles, theme, dark);
+        this._frameColors = builtColors;
+        if (!transitioning) {
+          this._starColorCache = { layout, dark, accent: theme.accent, colors: builtColors };
+        }
+      }
+      this._frameViewBounds = viewBounds;
+
       this.drawGalaxies(ctx, theme);
       this.drawSubGalaxies(ctx, map, theme, zoom);
       this.drawPrimaryEdges(ctx, map, theme, focus, zoom);
       this.drawLateralEdges(ctx, map, theme, zoom);
-      this.drawNodes(ctx, map, styles, theme, focus, zoom);
+      const geometry = this.screenGeometry(map, styles, this.width, this.height, zoom, 72);
+      this.drawNodes(ctx, map, styles, theme, focus, zoom, geometry.circleById);
 
-      // Labels are painted in SCREEN space so glyphs stay razor sharp and never
-      // scale up when zoomed out.
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-      this.drawLabels(ctx, map, styles, theme, focus, zoom);
+      const labelCtx = this.drawLabels(ctx, map, styles, theme, focus, zoom, geometry);
 
+      const ca = this.calloutAnim;
+      const caId = ca?.nodeId || calloutAnchorId;
+      const caNode = caId ? (styles[caId] || layout.nodes?.[caId]) : null;
+      const caCircle = caId && labelCtx?.circleById ? labelCtx.circleById.get(caId) : null;
+      if (caNode && caCircle && ((ca?.curLine ?? 1) > 0.02 || (ca?.curText ?? 1) > 0.02)) {
+        starTree.drawH2Callout(ctx, {
+          node: caNode,
+          ci: caCircle,
+          layout,
+          projectStats: this.projectStats,
+          colorsById: this._frameColors,
+          theme,
+          dark,
+          lang: this.lang,
+          width: this.width,
+          height: this.height,
+          lineP: ca ? ca.curLine : 1,
+          textP: ca ? ca.curText : 1,
+          circles: labelCtx.circles,
+          screenEdges: labelCtx.screenEdges,
+          accepted: labelCtx.accepted,
+          hubRects: labelCtx.hubRects,
+          uiZones: this.getUiExcludeZones(),
+          pointerScreen: this.pointerScreen,
+          calloutAnchorCache: this.calloutAnchorCache
+        });
+      }
+
+      this._frameColors = null;
+      this._frameViewBounds = null;
       this.startPulseLoop();
     }
 
-    /**
-     * Soft borderless radial nebula behind each galaxy. Zero hard strokes: the
-     * glow only tints the background so project clusters read as star systems.
-     */
     drawGalaxies(ctx, theme) {
       const layout = this.current;
       if (!layout) return;
-      const galaxies = layout.galaxies || [];
-      if (!galaxies.length) return;
-      const map = this.posMap || {};
       const dark = theme.dark !== false;
-      const belt = this.renderedInboxBelt();
-      if (belt) this.drawInboxBelt(ctx, belt, dark);
-      for (const g of galaxies) {
-        if (!g || g.kind === 'inbox_belt') continue;
-        const hub = g.hubId ? map[g.hubId] : null;
-        const offset = this.galaxyDragOffset?.clusterId === g.hubId ? this.galaxyDragOffset : null;
-        const gx = hub && Number.isFinite(hub.x) ? hub.x : (Number.isFinite(g.cx) ? g.cx : 0) + (offset?.dx ?? 0);
-        const gy = hub && Number.isFinite(hub.y) ? hub.y : (Number.isFinite(g.cy) ? g.cy : 0) + (offset?.dy ?? 0);
-        const outer = Math.max(48, (Number.isFinite(g.radius) ? g.radius : 80) * 1.18);
-        const isProject = g.kind === 'project';
-        const color = g.color || theme.accent;
-        const stops = dark
-          ? [[0, isProject ? 0.11 : 0.055], [0.55, 0.04], [1, 0]]
-          : [[0, isProject ? 0.085 : 0.045], [1, 0]];
-        ctx.globalAlpha = 1;
-        ctx.setLineDash([]);
-        paintGraphGlow(ctx, gx, gy, outer, color, stops);
-      }
-      ctx.globalAlpha = 1;
+      const map = this.posMap || {};
+      const styles = this.styleNodes || layout.nodes || {};
+      const colorsById = this._frameColors || buildStarTreeColors(styles, theme, dark);
+      const { focusAnchorId } = this.effectiveHoverAnchors ? this.effectiveHoverAnchors() : { focusAnchorId: this.hoveredId || this.selectedId };
+      const fa = this.focusAnim || { curDim: this.focusSet ? 1 : 0, curWeights: new Map() };
+      starTree.drawStarTreeTerritoryAndGlows(ctx, {
+        layout,
+        posMap: map,
+        styles,
+        colorsById,
+        theme,
+        dark,
+        zoom: this.camera?.zoom || 1,
+        renderedBelt: this.renderedInboxBelt(),
+        galaxyDragOffset: this.galaxyDragOffset,
+        focusDim: fa.curDim,
+        focusWeights: fa.curWeights,
+        focusAnchorId,
+        sprites: this.starTreeSprites,
+        doc: this.filterDocument || (typeof document !== 'undefined' ? document : null)
+      });
     }
 
     drawInboxBelt(ctx, belt, dark) {
@@ -2256,56 +2791,23 @@ function createGraphViewClass(deps) {
     drawPrimaryEdges(ctx, map, theme, focus, zoom) {
       const layout = this.current;
       if (!layout) return;
-      const styles = this.styleNodes || {};
-      const lineScale = Math.sqrt(Math.max(0.5, zoom));
-      for (const edge of this.blendedPrimaryEdges()) {
-        const a = map[edge.source];
-        const b = map[edge.target];
-        if (!a || !b) continue;
-        const alphaA = a.alpha === undefined ? 1 : a.alpha;
-        const alphaB = b.alpha === undefined ? 1 : b.alpha;
-        const fade = edge.fade === undefined ? 1 : edge.fade;
-        const edgeAlpha = Math.min(alphaA, alphaB) * fade;
-        if (edgeAlpha <= 0.03) continue;
-
-        const focused = Boolean(focus && focus.has(edge.source) && focus.has(edge.target));
-        const dim = focus && !focused;
-        // Delicate starlight: quiet at rest, bright when both endpoints are in focus.
-        const parentNode = styles[edge.source] || {};
-        const hubEdge = parentNode.kind === 'project_hub';
-        const base = hubEdge
-          ? (focused ? 0.88 : (edge.bridge ? 0.36 : 0.50))
-          : (focused ? 0.86 : (edge.bridge ? 0.30 : 0.34));
-        ctx.globalAlpha = edgeAlpha * base * (dim ? 0.16 : 1);
-        const parentColor = parentNode.color || theme.accent;
-        if (edge.bridge) {
-          ctx.strokeStyle = withAlpha(theme.accent, 0.55);
-          ctx.setLineDash([5, 4]);
-        } else {
-          let stroke = null;
-          try {
-            stroke = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
-          } catch (err) {
-            stroke = null;
-          }
-          if (stroke) {
-            stroke.addColorStop(0, withAlpha(parentColor, 0.55));
-            stroke.addColorStop(1, withAlpha(theme.border, 0.55));
-            ctx.strokeStyle = stroke;
-          } else {
-            ctx.strokeStyle = withAlpha(theme.border, 0.7);
-          }
-          ctx.setLineDash([]);
-        }
-        const lineWidth = Math.max(0.65 / zoom, Math.min(2.6, Number.isFinite(edge.width) ? edge.width : 1) / lineScale);
-        ctx.lineWidth = lineWidth * (hubEdge ? 1 : 0.82);
-        ctx.beginPath();
-        ctx.moveTo(a.x, a.y);
-        ctx.lineTo(b.x, b.y);
-        ctx.stroke();
-      }
-      ctx.setLineDash([]);
-      ctx.globalAlpha = 1;
+      const dark = theme.dark !== false;
+      const styles = this.styleNodes || layout.nodes || {};
+      const colorsById = this._frameColors || buildStarTreeColors(styles, theme, dark);
+      const fa = this.focusAnim || { curDim: focus ? 1 : 0, curWeights: new Map() };
+      starTree.drawStarTreePrimaryEdges(ctx, {
+        layout,
+        edges: this.blendedPrimaryEdges(),
+        posMap: map,
+        styles,
+        colorsById,
+        theme,
+        dark,
+        zoom: zoom || 1,
+        viewBounds: this._frameViewBounds || null,
+        focusDim: fa.curDim,
+        focusWeights: fa.curWeights
+      });
     }
 
     drawLateralEdges(ctx, map, theme, zoom) {
@@ -2327,12 +2829,14 @@ function createGraphViewClass(deps) {
 
         ctx.globalAlpha = alpha * 0.85;
         ctx.strokeStyle = withAlpha(theme.accent, 0.72);
-        ctx.setLineDash([4, 4]);
-        ctx.lineWidth = 1.2 / zoom;
+        const related = edge.relation === 'related';
+        ctx.setLineDash(related ? [1.5, 3] : edge.relation === 'derived_from' ? [8, 3, 2, 3] : [4, 4]);
+        ctx.lineWidth = (related ? 1 : 1.2) / zoom;
         const { cx, cy } = traceGraphArc(ctx, a, b);
         ctx.stroke();
         ctx.setLineDash([]);
 
+        if (related) continue;
         // Directional arrowhead at the target end.
         const angle = Math.atan2(b.y - cy, b.x - cx);
         const size = 7 / zoom;
@@ -2348,105 +2852,37 @@ function createGraphViewClass(deps) {
       ctx.globalAlpha = 1;
     }
 
-    drawNodes(ctx, map, styles, theme, focus, zoom) {
-      const reduced = this.reducedMotion();
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      const pulse = reduced ? 0.5 : (0.5 + 0.5 * Math.sin(now * 0.003));
-      for (const id of Object.keys(map)) {
-        const pos = map[id];
-        const node = styles[id];
-        if (!pos || !node) continue;
-        const alpha = pos.alpha === undefined ? 1 : pos.alpha;
-        if (alpha <= 0.02) continue;
-
-        const r = Math.max(2.5, pos.r || node.r || 5);
-        const color = node.color || theme.accent;
-        const dim = focus && !focus.has(id);
-        const baseAlpha = alpha * (dim ? 0.42 : 1) * (node.status === 'closed' ? CLOSED_ALPHA : 1);
-
-        // Project hubs: soft double radial star glow (translucent halo + crisp core).
-        // `dashboard` is only a legacy v1 fallback; v2 has no dashboard node.
-        if (node.kind === 'project_hub' || node.kind === 'dashboard') {
-          let halo = null;
-          try {
-            halo = ctx.createRadialGradient(pos.x, pos.y, r * 0.4, pos.x, pos.y, Math.max(r * 1.85, r + 1));
-          } catch (err) {
-            halo = null;
-          }
-          if (halo) {
-            halo.addColorStop(0, withAlpha(color, 0.34));
-            halo.addColorStop(0.55, withAlpha(color, 0.12));
-            halo.addColorStop(1, withAlpha(color, 0));
-            ctx.globalAlpha = baseAlpha;
-            ctx.fillStyle = halo;
-            ctx.beginPath();
-            ctx.arc(pos.x, pos.y, Math.max(r * 1.85, r + 1), 0, TAU);
-            ctx.fill();
-          }
-          ctx.globalAlpha = baseAlpha * 0.55;
-          ctx.strokeStyle = withAlpha(color, 0.45);
-          ctx.lineWidth = 1.1 / zoom;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, r * 1.35, 0, TAU);
-          ctx.stroke();
-        }
-
-        // In-progress / running: gentle breathing outer ring.
-        if (node.status === 'in_progress' || node.status === 'running') {
-          const breath = 2.6 + 2.4 * pulse;
-          ctx.globalAlpha = baseAlpha * (0.28 + 0.34 * pulse);
-          strokeGraphRing(ctx, pos.x, pos.y, r + breath / zoom,
-            withAlpha(color, 0.4 + 0.3 * pulse), (3.2 + 1.4 * pulse) / zoom);
-        }
-
-        // Node body.
-        ctx.globalAlpha = node.bridge ? baseAlpha * 0.22 : baseAlpha;
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r, 0, TAU);
-        ctx.fill();
-
-        ctx.globalAlpha = baseAlpha;
-        ctx.strokeStyle = withAlpha(theme.bg, 0.55);
-        ctx.lineWidth = 1 / zoom;
-        ctx.beginPath();
-        ctx.arc(pos.x, pos.y, r, 0, TAU);
-        ctx.stroke();
-
-        // Bridge: dashed outer ring.
-        if (node.bridge) {
-          ctx.globalAlpha = baseAlpha * 0.9;
-          ctx.strokeStyle = withAlpha(color, 0.8);
-          ctx.setLineDash([3, 3]);
-          ctx.lineWidth = 1.2 / zoom;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, r + 3 / zoom, 0, TAU);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-
-        // Hard failure states get a crisp red ring.
-        if (node.status === 'blocked' || node.status === 'failed' ||
-            node.status === 'orphaned' || node.status === 'needs_reassignment') {
-          ctx.globalAlpha = Math.max(baseAlpha, 0.9);
-          ctx.strokeStyle = '#E06C75';
-          ctx.lineWidth = 1.8 / zoom;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, r + 1.5 / zoom, 0, TAU);
-          ctx.stroke();
-        }
-
-        // Hover / selected halo.
-        if (id === this.selectedId || id === this.hoveredId) {
-          ctx.globalAlpha = 1;
-          ctx.strokeStyle = withAlpha(theme.accent, id === this.selectedId ? 0.95 : 0.7);
-          ctx.lineWidth = (id === this.selectedId ? 2.4 : 1.8) / zoom;
-          ctx.beginPath();
-          ctx.arc(pos.x, pos.y, r + 5 / zoom, 0, TAU);
-          ctx.stroke();
-        }
+    drawNodes(ctx, map, styles, theme, focus, zoom, circleById) {
+      const dark = theme.dark !== false;
+      const colorsById = this._frameColors || buildStarTreeColors(styles, theme, dark);
+      const fa = this.focusAnim || (() => {
+        const w = new Map();
+        if (focus) for (const fid of focus) w.set(fid, 1);
+        return { curDim: focus ? 1 : 0, curWeights: w };
+      })();
+      if (focus && !this.focusAnim) {
+        for (const fid of focus) if (!fa.curWeights.has(fid)) fa.curWeights.set(fid, 1);
       }
-      ctx.globalAlpha = 1;
+      const ma = this.hoverMicroAnim || { nodeId: this.hoveredId || this.selectedId || null, cur: (this.hoveredId || this.selectedId) ? 1 : 0 };
+      starTree.drawStarTreeNodes(ctx, {
+        circleById,
+        posMap: map || {},
+        styles: styles || {},
+        colorsById,
+
+        theme,
+        dark,
+        zoom: zoom || 1,
+        viewBounds: this._frameViewBounds || null,
+        hoveredId: this.hoveredId || null,
+        selectedId: this.selectedId || null,
+        focusDim: fa.curDim,
+        focusWeights: fa.curWeights,
+        hoverMicroId: ma.nodeId,
+        hoverMicroCur: ma.cur,
+        sprites: this.starTreeSprites || null,
+        doc: this.filterDocument || (typeof document !== 'undefined' ? document : null)
+      });
     }
 
     /**
@@ -2472,7 +2908,8 @@ function createGraphViewClass(deps) {
     }
 
     labelFocus(id, relZoom, focus) {
-      if (id === this.hoveredId) return LABEL_FOCUS.hovered;
+      const { focusAnchorId } = this.effectiveHoverAnchors ? this.effectiveHoverAnchors() : { focusAnchorId: this.hoveredId };
+      if (id === focusAnchorId) return LABEL_FOCUS.hovered;
       if (id === this.selectedId) return LABEL_FOCUS.selected;
       if (!focus || !focus.has(id)) return 0;
       if (this.focusAncestors.has(id)) return LABEL_FOCUS.ancestor;
@@ -2480,34 +2917,41 @@ function createGraphViewClass(deps) {
       return 0;
     }
 
-    /** Project prominence and card depth determine the underlying zoom fade. */
+    /** StarTree hysteresis LOD + comfortable non-focus retention. */
     labelAlpha(node, zoom, maxProjectWeight, focus = this.focusSet) {
       if (!node) return 0;
       const id = node.id;
       const relZoom = this.labelRelativeZoom(zoom);
+      const effZoom = relZoom * (starTree.STARTREE_CONFIG.labelDensity ?? 0.96);
       const emphasis = this.labelFocus(id, relZoom, focus);
       if (emphasis >= LABEL_FOCUS.selected) return 1;
       const tier = labelTier(node);
       let lodAlpha;
       if (tier === 0) {
-        const maxWeight = Math.max(1, maxProjectWeight || this.maxProjectWeight());
-        const prom = Math.log2(1 + Math.max(1, node.weight || 1)) / Math.max(1, Math.log2(1 + maxWeight));
-        const startRel = 0.35 + (1 - prom) * 0.92;
-        lodAlpha = smoothstep(startRel, startRel + 0.35, relZoom);
+        lodAlpha = smoothstep(0.24, 0.44, effZoom);
       } else {
         const [start, end] = LABEL_TIERS[tier].fade;
-        lodAlpha = smoothstep(start, end, relZoom);
+        lodAlpha = smoothstep(start, end, effZoom);
       }
       if (emphasis === LABEL_FOCUS.ancestor) return Math.max(lodAlpha, 0.92);
       if (emphasis === LABEL_FOCUS.child) return Math.max(lodAlpha, 0.85);
-      return focus && !focus.has(id) ? lodAlpha * 0.16 : lodAlpha;
+      if (focus && !focus.has(id)) {
+        const keep = tier === 0 ? starTree.STARTREE_CONFIG.nonFocusHubTitleMin : starTree.STARTREE_CONFIG.nonFocusDim;
+        return lodAlpha * keep;
+      }
+      return lodAlpha;
     }
 
-    /** Crisp screen-space font for a label candidate. */
+    /** Crisp screen-space StarTree font sizing for a label candidate. */
     labelFont(node) {
-      const { size, weight, brightness } = LABEL_TIERS[labelTier(node)];
-      const fontSize = size ?? clamp(10.5 + Math.log2(1 + (node.weight || 1)) * 0.55, 11, 13.5);
-      return { size: fontSize, weight, brightness };
+      const tier = labelTier(node);
+      const { size, weight, brightness } = LABEL_TIERS[tier];
+      if (tier === 0) {
+        const base = starTree.STARTREE_CONFIG.titleSize;
+        const prom = Math.log2(1 + Math.max(1, node.weight || 1));
+        return { size: clamp(base - 1.0 + prom * 0.30, 11.2, base + 1.2), weight, brightness };
+      }
+      return { size, weight, brightness };
     }
 
     labelPriority(node, zoom = this.camera.zoom, focus = this.focusSet) {
@@ -2520,66 +2964,228 @@ function createGraphViewClass(deps) {
       return LABEL_TIERS[labelTier(node)].priority + weight;
     }
 
-    drawLabels(ctx, map, styles, theme, focus, zoom) {
-      const width = this.width || 0;
-      const height = this.height || 0;
-      const maxWeight = this.maxProjectWeight();
-      const relZoom = this.labelRelativeZoom(zoom);
-      const fontFamily = theme.font || '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
-      const candidates = [];
+    updateHysteresisTiers(effZoom) {
+      const prev = this.tierVisible || { 1: false, 2: false, 3: false };
+      const next = { ...prev };
+      if (!next[1] && effZoom >= 1.38) next[1] = true;
+      else if (next[1] && effZoom <= 1.24) next[1] = false;
+      if (!next[2] && effZoom >= 1.98) next[2] = true;
+      else if (next[2] && effZoom <= 1.80) next[2] = false;
+      if (!next[3] && effZoom >= 2.55) next[3] = true;
+      else if (next[3] && effZoom <= 2.35) next[3] = false;
+      this.tierVisible = next;
+      return next;
+    }
+
+    // One camera snapshot per view. Moving, dragging, filtering or resizing invalidates it.
+    screenGeometry(map, styles, width, height, zoom, CELL) {
+      const { x, y } = this.camera;
+      const cache = this.labelGeometry;
+      const reusable = map === this.staticPositions?.map;
+      if (reusable && cache?.map === map && cache.x === x && cache.y === y &&
+          cache.width === width && cache.height === height && cache.zoom === zoom) return cache;
+
       const circles = [];
+      const circleById = new Map();
+      const circleGrid = new Map();
+      let maxRadius = 0;
       for (const id of Object.keys(map)) {
         const pos = map[id];
         const node = styles[id];
         if (!pos || !node) continue;
-        const nodeAlpha = pos.alpha === undefined ? 1 : pos.alpha;
+        const nodeAlpha = pos.alpha ?? 1;
         if (nodeAlpha <= 0.02) continue;
-        const active = id === this.hoveredId || id === this.selectedId;
-        const rPx = Math.max(2.5, pos.r || node.r || 5) * zoom;
-        const sx = (pos.x - this.camera.x) * zoom + width / 2;
-        const sy = (pos.y - this.camera.y) * zoom + height / 2;
-        if (rPx >= 5.5 || active) circles.push({ id, sx, sy, rPx, active });
+        const sx = (pos.x - x) * zoom + width / 2;
+        const sy = (pos.y - y) * zoom + height / 2;
+        if (sx < -120 || sx > width + 120 || sy < -120 || sy > height + 120) continue;
+        const rWorld = starTree.nodeVisualRadius(node, zoom, undefined, pos.r);
+        const core = rWorld * zoom;
+        const marker = starTree.statusMarker(node, core);
+        const rPx = core + (marker?.extent || 0);
+        const circle = { id, node, sx, sy, rPx, core, marker, rWorld, nodeAlpha, active: false };
+        circles.push(circle);
+        circleById.set(id, circle);
+        maxRadius = Math.max(maxRadius, rPx);
+        const key = Math.floor(sx / CELL) + ':' + Math.floor(sy / CELL);
+        if (!circleGrid.has(key)) circleGrid.set(key, []);
+        circleGrid.get(key).push(circle);
+      }
+      // Share free space between neighboring rings. Never displace a task
+      // or shrink its core to fit a status glyph.
+      for (const c of circles) {
+        const m = c.marker;
+        if (!m) continue;
+        let allowance = m.extent;
+        const reach = c.rPx + maxRadius + 0.5;
+        for (let gx = Math.floor((c.sx - reach) / CELL); gx <= Math.floor((c.sx + reach) / CELL); gx++) {
+          for (let gy = Math.floor((c.sy - reach) / CELL); gy <= Math.floor((c.sy + reach) / CELL); gy++) {
+            const neighbors = circleGrid.get(gx + ':' + gy);
+            if (!neighbors) continue;
+            for (const n of neighbors) {
+              if (n === c) continue;
+              const dx = n.sx - c.sx, dy = n.sy - c.sy;
+              if (Math.abs(dx) > reach || Math.abs(dy) > reach) continue;
+              const free = Math.sqrt(dx * dx + dy * dy) - c.core - n.core - 0.35;
+              allowance = Math.min(allowance, n.marker ? free / 2 : free);
+            }
+          }
+        }
+        if (allowance < m.extent) {
+          const scale = Math.max(0, allowance / m.extent);
+          m.gap *= scale;
+          m.width *= scale;
+          m.dot *= scale;
+          m.extent *= scale;
+          c.rPx = c.core + m.extent;
+          if (m.width < 0.25) m.hidden = true;
+        }
+      }
+      const screenEdges = [];
+      const edgeGrid = circles.length > 450 && this.tierVisible[1] ? new Map() : null;
+      const padScreen = 90;
+      for (const e of this.current?.primaryEdges || []) {
+        const ca = circleById.get(e.source);
+        const cb = circleById.get(e.target);
+        if (!ca || !cb) continue;
+        if (Math.max(ca.sx, cb.sx) < -padScreen || Math.min(ca.sx, cb.sx) > width + padScreen ||
+            Math.max(ca.sy, cb.sy) < -padScreen || Math.min(ca.sy, cb.sy) > height + padScreen) continue;
+        const edge = { x1: ca.sx, y1: ca.sy, x2: cb.sx, y2: cb.sy, s: e.source, t: e.target };
+        screenEdges.push(edge);
+        if (!edgeGrid) continue;
+        for (let gx = Math.floor(Math.min(ca.sx, cb.sx) / CELL); gx <= Math.floor(Math.max(ca.sx, cb.sx) / CELL); gx++) {
+          for (let gy = Math.floor(Math.min(ca.sy, cb.sy) / CELL); gy <= Math.floor(Math.max(ca.sy, cb.sy) / CELL); gy++) {
+            const key = gx + ':' + gy;
+            if (!edgeGrid.has(key)) edgeGrid.set(key, []);
+            edgeGrid.get(key).push(edge);
+          }
+        }
+      }
+
+      const result = { map, x, y, width, height, zoom, circles, circleById, circleGrid, maxRadius, screenEdges, edgeGrid };
+      this.labelGeometry = reusable ? result : null;
+      return result;
+    }
+
+    drawLabels(ctx, map, styles, theme, focus, zoom, geometry) {
+      const width = this.width || 0;
+      const height = this.height || 0;
+      const maxWeight = this.maxProjectWeight();
+      const relZoom = this.labelRelativeZoom(zoom);
+      const effZoom = relZoom * (starTree.STARTREE_CONFIG.labelDensity ?? 0.96);
+      this.updateHysteresisTiers(effZoom);
+      const sansFont = theme.font || '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif';
+      const monoFont = '"JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace';
+
+      const { focusAnchorId, calloutAnchorId } = this.effectiveHoverAnchors ? this.effectiveHoverAnchors() : {
+        focusAnchorId: this.selectedId || this.hoveredId,
+        calloutAnchorId: this.selectedId || this.hoveredId
+      };
+      const anchorNode = focusAnchorId ? (styles[focusAnchorId] || this.current?.nodes?.[focusAnchorId]) : null;
+      const isHubFocused = anchorNode && (anchorNode.kind === 'project_hub' || anchorNode.kind === 'dashboard');
+      const caId = this.calloutAnim?.nodeId || calloutAnchorId;
+      const calloutTextP = this.calloutAnim ? this.calloutAnim.curText : (caId ? 1 : 0);
+
+      const CELL = 72;
+      const candidates = [];
+      const { circles, circleById, circleGrid, maxRadius, screenEdges, edgeGrid } =
+        geometry || this.screenGeometry(map, styles, width, height, zoom, CELL);
+      for (const ci of circles) {
+        const { id, node, nodeAlpha, rWorld, rPx, sx, sy } = ci;
+        const active = id === this.hoveredId || id === this.selectedId || id === caId;
+        ci.active = active;
         if (nodeAlpha <= 0.05) continue;
-        const alpha = this.labelAlpha(node, zoom, maxWeight, focus) * nodeAlpha;
-        if (alpha <= 0.04) continue;
+        if (sx < -60 || sx > width + 60 || sy < -40 || sy > height + 40) continue;
+
+        // Avoid duplicate label under H2 callout when H2 is drawing a card annotation
+        const caNode = caId ? (styles[caId] || this.current?.nodes?.[caId]) : null;
+        if (caId && caNode && caNode.kind !== 'project_hub' && id === caId && calloutTextP > 0.15) {
+          continue;
+        }
+
+        const tier = labelTier(node);
+        // CSS pixels already account for DPR. A narrow fit must not unlock
+        // tiny identifiers just because its relative zoom is large.
+        if (tier && !active && !focus?.has(id) &&
+            (!this.tierVisible[tier] || rWorld * zoom < 2.3)) continue;
+        const muted = node.historical && !active && !focus?.has(id);
+        const revealSub = isHubFocused && node.project === anchorNode.project && tier === 1;
+        let alpha = this.labelAlpha(node, zoom, maxWeight, focus) * nodeAlpha * (muted ? 0.78 : 1);
+        if (revealSub) alpha = Math.max(alpha, 0.88 * nodeAlpha);
+        if (alpha <= 0.05 || (tier && !active && alpha < 0.32)) continue;
+        if (tier && !focus) alpha = Math.max(0.84, alpha);
 
         const fullLabel = this.labelText(node);
-        const text = node.kind === 'card' && !active ? compactCardLabel(node, fullLabel) : fullLabel;
-        if (!text) continue;
+        const text = node.kind === 'card' && !active ? (node.code || compactCardLabel(node, fullLabel)) : fullLabel;
+        if (!text || text === 'undefined' || text === 'null') continue;
 
         const font = this.labelFont(node);
-        if (sx < -80 || sx > width + 80 || sy < -40 || sy > height + 40) continue;
-
         const emphasis = this.labelFocus(id, relZoom, focus);
         candidates.push({
-          id, node, text, active, sx, sy, rPx,
+          id, node, tier, text, active, sx, sy, rPx,
           alpha: alpha * font.brightness,
           color: font.weight === '400' ? theme.muted : theme.text,
           fontPx: font.size,
           weight: font.weight,
-          order: emphasis ? -emphasis : labelTier(node),
+          order: emphasis ? -emphasis : tier,
           priority: this.labelPriority(node, zoom, focus)
         });
       }
-      // Keep tiers strict even when a deep branch has hundreds of descendants.
+
       candidates.sort((a, b) => a.order - b.order || b.priority - a.priority);
 
       const accepted = [];
+      const acceptedGrid = new Map();
+      const labelOrigins = new Map();
+      const hubRects = new Map();
+      const uiZones = this.getUiExcludeZones ? this.getUiExcludeZones() : [];
+      const safetyMargin = starTree.STARTREE_CONFIG.titleSafetyMargin;
+
+      const queryNearby = (grid, rect, pad) => {
+        const out = [];
+        const minGx = Math.floor((rect.left - pad) / CELL);
+        const maxGx = Math.floor((rect.right + pad) / CELL);
+        const minGy = Math.floor((rect.top - pad) / CELL);
+        const maxGy = Math.floor((rect.bottom + pad) / CELL);
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          for (let gy = minGy; gy <= maxGy; gy++) {
+            const b = grid.get(gx + ':' + gy);
+            if (b) for (let i = 0; i < b.length; i++) out.push(b[i]);
+          }
+        }
+        return out;
+      };
+
+      const pushAccepted = (rect) => {
+        accepted.push(rect);
+        const minGx = Math.floor(rect.left / CELL);
+        const maxGx = Math.floor(rect.right / CELL);
+        const minGy = Math.floor(rect.top / CELL);
+        const maxGy = Math.floor(rect.bottom / CELL);
+        for (let gx = minGx; gx <= maxGx; gx++) {
+          for (let gy = minGy; gy <= maxGy; gy++) {
+            const k = gx + ':' + gy;
+            let b = acceptedGrid.get(k);
+            if (!b) { b = []; acceptedGrid.set(k, b); }
+            b.push(rect);
+          }
+        }
+      };
+
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.shadowColor = withAlpha(theme.bg, theme.dark ? 0.94 : 0.88);
-      ctx.shadowBlur = 5;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
       for (const candidate of candidates) {
-        const { id, node, text, active, fontPx, weight, sx, sy: nodeSy, rPx, alpha } = candidate;
-        const labelFont = weight + ' ' + fontPx.toFixed(2) + 'px ' + fontFamily;
-        const codeFontPx = fontPx * 0.94;
-        const codeFont = weight + ' ' + codeFontPx.toFixed(2) + 'px ' + fontFamily;
+        const { id, node, tier, text, active, fontPx, weight, sx, sy: nodeSy, rPx, alpha } = candidate;
+        // Avoid ambiguous stacked codes even when one label flips above its star.
+        const col = Math.floor(sx / 8);
+        if (tier && !active && labelOrigins.get(col)?.some(y => Math.abs(y - nodeSy) < fontPx + 5)) continue;
+        const labelFont = weight + ' ' + fontPx.toFixed(2) + 'px ' + sansFont;
+        const codeFontPx = fontPx * 0.92;
+        const codeFont = '500 ' + codeFontPx.toFixed(2) + 'px ' + (tier > 0 && node.code ? monoFont : sansFont);
         const prefix = node.code + ' ';
         const split = node.kind === 'card' && node.code && text.startsWith(prefix) && text.length > prefix.length;
         const title = split ? text.slice(prefix.length) : text;
 
+        if ('letterSpacing' in ctx) ctx.letterSpacing = tier === 0 ? '0.04em' : '0px';
         ctx.font = labelFont;
         let textWidth = ctx.measureText(title).width;
         let titleOffset = 0;
@@ -2589,57 +3195,127 @@ function createGraphViewClass(deps) {
           titleOffset = ctx.measureText(node.code).width + spaceWidth;
           textWidth += titleOffset;
         }
-        const left = sx - textWidth / 2;
-        const padX = active ? 5 : 0;
-        const padY = active ? 2 : 0;
-        const offset = Math.max(3, rPx) + 4;
-        let sy = nodeSy + offset;
-        const rectAt = (y) => ({
-          left: left - padX, top: y - padY,
-          right: left + textWidth + padX, bottom: y + fontPx + padY
-        });
-        const tier = labelTier(node);
-        const hitsCircle = (rect) => circles.some((circle) =>
-          circle.id !== id && (circle.active || circle.rPx >= rPx * 0.85) && circleOverlapsRect(circle, rect));
-        let rect = rectAt(sy);
-        if (hitsCircle(rect)) {
-          const aboveY = nodeSy - offset - fontPx;
-          const aboveRect = rectAt(aboveY);
-          if (!hitsCircle(aboveRect)) {
-            sy = aboveY;
-            rect = aboveRect;
-          } else if (!active && tier > 1) {
-            continue;
+
+        const off = Math.max(5, rPx) + (tier === 0 ? safetyMargin : 6);
+        const rectAt = (lx, ly) => ({ left: lx, top: ly, right: lx + textWidth, bottom: ly + fontPx });
+        const anchors = [
+          { x: sx - textWidth / 2, y: nodeSy + off },
+          { x: sx - textWidth / 2, y: nodeSy - off - fontPx },
+          { x: sx + off, y: nodeSy - fontPx / 2 },
+          { x: sx - off - textWidth, y: nodeSy - fontPx / 2 }
+        ];
+        if (tier && !active) {
+          anchors.length = 2;
+          // A short lateral shift clears a tiny satellite near the end of the line.
+          for (const dx of [-8, 8]) {
+            anchors.splice(1, 0, { x: anchors[0].x + dx, y: anchors[0].y });
           }
         }
-        if (graphLabelOverlaps(rect, accepted)) continue;
-        accepted.push(rect);
-
-        if (active) {
-          ctx.save();
-          ctx.globalAlpha = 1;
-          ctx.shadowColor = 'transparent';
-          ctx.fillStyle = withAlpha(theme.bg, theme.dark ? 0.82 : 0.88);
-          ctx.beginPath();
-          ctx.roundRect(rect.left, rect.top, textWidth + padX * 2, fontPx + padY * 2, 4);
-          ctx.fill();
-          ctx.restore();
+        if (!tier) {
+          for (const dy of [off, -off - fontPx, off + 18, -off - fontPx - 18, off + 34, -off - fontPx - 34, off + 50, -off - fontPx - 50]) {
+            for (const dx of [0, -textWidth, -textWidth / 2]) {
+              anchors.push({ x: sx + dx, y: nodeSy + dy });
+            }
+          }
         }
+
+        const measureCirclePen = (candRect) => {
+          const cPad = tier === 0 ? 5 : 3;
+          const nearCircles = queryNearby(circleGrid, candRect, maxRadius + cPad);
+          let circlePen = 0;
+          for (let ciIdx = 0; ciIdx < nearCircles.length; ciIdx++) {
+            const ci = nearCircles[ciIdx];
+            if (ci.id === id) continue;
+            const dep = starTree.circleOverlapDepth(ci, candRect, cPad + (ci.active ? 4 : 0));
+            if (dep > 0) circlePen += dep * 18 + (ci.node.kind === 'project_hub' ? 40 : 12);
+          }
+          return circlePen;
+        };
+
+        let sy = anchors[0].y;
+        let drawX = anchors[0].x;
+        let rect = null;
+        let bestScore = Infinity;
+
+        // Only expand the search when all nearby anchors fail. Dense fans
+        // can obscure long project titles on wide canvases too.
+        let extra = off + 62;
+        const maxExtra = off + Math.min(240, Math.max(112, textWidth));
+        for (let ai = 0; ; ai++) {
+          if (ai === anchors.length) {
+            if (tier || rect || extra > maxExtra) break;
+            for (const dx of [0, -32, 32, -64, 64]) {
+              const x = clamp(sx - textWidth / 2 + dx, 7, Math.max(7, width - textWidth - 7));
+              anchors.push({ x, y: nodeSy - extra - fontPx }, { x, y: nodeSy + extra });
+            }
+            // A tall fan may have a clear pocket beside it, even where
+            // the rows directly above and below the hub are obstructed.
+            for (const dy of [0, -32, 32, -64, 64]) {
+              const y = nodeSy - fontPx / 2 + dy;
+              anchors.push({ x: sx - extra - textWidth, y }, { x: sx + extra, y });
+            }
+            extra += 10;
+          }
+          const anchor = anchors[ai];
+          const x = clamp(anchor.x, 6, Math.max(6, width - textWidth - 6));
+          if (Math.abs(x - anchor.x) > 12) continue;
+          const box = rectAt(x, anchor.y);
+          if (box.right > width - 6 || box.top < 6 || box.bottom > height - 6) continue;
+          if (queryNearby(acceptedGrid, box, 12).some(r => starTree.rectOverlapsRect(box, r, 8, 4))) {
+            if (tier && !active) break;
+            continue;
+          }
+          if (uiZones.some(z => starTree.rectOverlapsRect(box, z, 4, 4)) || measureCirclePen(box)) continue;
+          let score = ai;
+          if (score >= bestScore) break;
+          for (const e of edgeGrid ? new Set(queryNearby(edgeGrid, box, 0)) : screenEdges) {
+            if (starTree.segmentIntersectsRect(e.x1, e.y1, e.x2, e.y2, box)) score += 9;
+            if (score >= bestScore || (tier && score >= 9)) break;
+          }
+          if (score >= bestScore || (tier && score >= 9)) continue;
+          bestScore = score;
+          rect = box;
+          drawX = x;
+          sy = anchor.y;
+          if (score === ai) break;
+        }
+
+        if (!rect) continue;
+        pushAccepted(rect);
+        if (tier) {
+          if (!labelOrigins.has(col)) labelOrigins.set(col, []);
+          labelOrigins.get(col).push(nodeSy);
+        }
+        if (tier === 0) hubRects.set(id, rect);
+
         if (split) {
           ctx.font = codeFont;
-          ctx.globalAlpha = alpha * 0.68;
+          if (typeof ctx.strokeText === 'function') {
+            ctx.globalAlpha = alpha * 0.80;
+            ctx.strokeStyle = theme.bg;
+            ctx.lineWidth = 3.0;
+            ctx.lineJoin = 'round';
+            ctx.strokeText(node.code, drawX, sy);
+          }
+          ctx.globalAlpha = alpha * 0.78;
           ctx.fillStyle = theme.muted;
-          ctx.fillText(node.code, left, sy);
+          ctx.fillText(node.code, drawX, sy);
         }
         ctx.font = labelFont;
+        if (typeof ctx.strokeText === 'function') {
+          ctx.globalAlpha = alpha * 0.86;
+          ctx.strokeStyle = theme.bg;
+          ctx.lineWidth = 3.5;
+          ctx.lineJoin = 'round';
+          ctx.strokeText(title, drawX + titleOffset, sy);
+        }
         ctx.globalAlpha = alpha;
         ctx.fillStyle = candidate.color;
-        ctx.fillText(title, left + titleOffset, sy);
+        ctx.fillText(title, drawX + titleOffset, sy);
       }
+      if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
       ctx.globalAlpha = 1;
-      ctx.shadowColor = 'transparent';
-      ctx.shadowBlur = 0;
-      ctx.shadowOffsetY = 0;
+      return { circles, circleById, screenEdges, accepted, hubRects };
     }
 
     labelText(node) {
@@ -2655,6 +3331,14 @@ function createGraphViewClass(deps) {
       this.cancelTransition();
       this.cancelCamera();
       this.cancelPhysics();
+      this.cancelStarAnim();
+      this.hoverCtrl?.destroy();
+      this.starTreeSprites?.clear();
+      this.calloutAnchorCache?.clear();
+      this.projectStats?.clear();
+      this._starColorCache = null;
+      this.staticPositions = null;
+      this.labelGeometry = null;
       this.drag = null;
       this.pointerId = null;
       this.cancelPulse();
@@ -2704,6 +3388,13 @@ function createGraphViewClass(deps) {
       this.fitBtn = null;
       this.emptyEl = null;
       this.presetButtons = [];
+      this.detailEl = null;
+      this.detailAccentEl = null;
+      this.detailTitleEl = null;
+      this.detailPathEl = null;
+      this.detailCodeEl = null;
+      this.detailStatusEl = null;
+      this.windowBlur = null;
       this.posMap = {};
       this.styleNodes = {};
       this.focusSet = null;
@@ -2721,5 +3412,5 @@ function createGraphViewClass(deps) {
 module.exports = {
   AGENTDECK_GRAPH_TYPE, GRAPH_UI, createGraphViewClass,
   collectGraphItems, readGraphDatabaseLinks, normalizePathKey, readGraphTheme, makeEl, clamp,
-  withAlpha, paintGraphGlow, traceGraphArc, strokeGraphRing, circleOverlapsRect, graphLabelOverlaps
+  withAlpha, projectRingColor, paintGraphGlow, traceGraphArc, strokeGraphRing, circleOverlapsRect, graphLabelOverlaps
 };

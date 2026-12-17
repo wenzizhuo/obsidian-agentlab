@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { getAgentDeckPaths, openDatabase } from "./database.js";
+import { checkLocalPath, clientFiles, installation } from "./installation.js";
 import { removeAgentIntegrations } from "./hooks.js";
-import { removeAgentInstructions, removeRuntimeIgnores } from "./instructions.js";
+import { removeAgentInstructions } from "./instructions.js";
 import { removeGlobalSettings, type CommandRunner } from "./setup.js";
 
 export interface UninstallOptions {
@@ -19,15 +21,33 @@ export function uninstallProject(options: UninstallOptions): string[] {
   const { projectRoot } = options;
   const paths = getAgentDeckPaths(projectRoot);
 
+  checkLocalPath(projectRoot, ".agentdeck/state/agentdeck.db");
   if (existsSync(paths.database)) {
     const database = openDatabase(projectRoot);
     try {
-      const active = database
-        .prepare("SELECT count(*) AS count FROM tasks WHERE status IN ('queued', 'running')")
-        .get() as { count: number };
-      if (active.count > 0) {
+      // Python mirrors open/in-progress Markdown cards as queued/running.
+      // Only exempt a local manual card with no live process, lease or run.
+      const rows = database.prepare(`SELECT id, task_file, worker_pid, agent_pid, launch_token
+        FROM tasks WHERE status IN ('queued','running')`).all();
+      const busy = rows.filter(row => {
+        if (row.worker_pid || row.agent_pid || row.launch_token || !/^[0-9a-f]{32}$/.test(String(row.id))) return true;
+        const relative = ".agentdeck/raw/by-id/" + row.id;
+        const dir = join(projectRoot, relative);
+        if (resolve(String(row.task_file)) !== join(dir, "task.json")) return true;
+        checkLocalPath(projectRoot, relative);
+        if (!existsSync(dir)) return false;
+        return readdirSync(dir).filter(file => file.endsWith(".run.json")).some(file => {
+          checkLocalPath(dir, file);
+          const run = JSON.parse(readFileSync(join(dir, file), "utf8"));
+          return ["starting", "running"].includes(run.state);
+        });
+      });
+      const inUse = database.prepare(`SELECT 1 FROM task_runs WHERE status = 'running'
+        UNION ALL SELECT 1 FROM claims WHERE julianday(expires_at) > julianday('now') LIMIT 1`).get();
+      if (inUse) throw Error("Active runs or leases. Finish work and release claims before uninstall.");
+      if (busy.length > 0) {
         throw new Error(
-          `${active.count} delegated task(s) are still running here. Stop them first (agentdeck dashboard, then Stop), then run uninstall again.`,
+          `${busy.length} delegated task(s) are still running here. Stop them first (agentdeck dashboard, then Stop), then run uninstall again.`,
         );
       }
     } finally {
@@ -36,24 +56,21 @@ export function uninstallProject(options: UninstallOptions): string[] {
   }
 
   const lines: string[] = [];
-  for (const file of removeAgentIntegrations(projectRoot)) lines.push(`Removed Deck Core from ${file.replaceAll("\\", "/")}.`);
+  const record = installation(projectRoot);
+  for (const file of [...clientFiles, "AGENTS.md", "CLAUDE.md", ".gitignore"]) checkLocalPath(projectRoot, file);
+  const edited = clientFiles.filter(name => record.files[name] && !record.managed(name));
+  if (edited.length) throw Error("Integration changed since init. Review before uninstall: " + edited.join(", "));
+  for (const file of removeAgentIntegrations(projectRoot, record.managed)) lines.push(`Removed Deck Core from ${file.replaceAll("\\", "/")}.`);
   for (const file of removeAgentInstructions(projectRoot)) lines.push(`Removed the Deck Core block from ${file}.`);
-  if (removeRuntimeIgnores(projectRoot)) lines.push("Removed Deck Core's lines from .gitignore.");
+  // Preserve runtime exclusions because the state and raw data remain on disk.
 
-  if (existsSync(paths.agentDeckDir)) {
-    try {
-      rmSync(paths.agentDeckDir, { recursive: true, force: true, maxRetries: 3 });
-      lines.push("Deleted .agentdeck/state/ (context, database, logs and timers). Context you committed is still in Git history.");
-    } catch (error) {
-      lines.push(
-        `Could not delete .agentdeck/state/ (${(error as Error).message}). Close any agent or dashboard using this project and delete it yourself.`,
-      );
-    }
-  }
+  for (const name of clientFiles) delete record.files[name];
+  if (existsSync(paths.agentDeckDir)) record.save();
 
   const removedFromProject = lines.length > 0;
+  lines.push("Kept Git privacy exclusions, cards, .agentdeck/state/ (databases and settings), raw history, source and Obsidian files. Disable Deck Office separately.");
   if (options.global) {
-    lines.push(...removeGlobalSettings({ env: options.env, homeDir: options.homeDir, runCommand: options.runCommand }));
+    lines.push(...removeGlobalSettings({ projectRoot, env: options.env, homeDir: options.homeDir, runCommand: options.runCommand }));
   } else {
     lines.push(
       "Kept the global Codex and Antigravity settings, which your other projects use. To remove those too: agentdeck uninstall --global",

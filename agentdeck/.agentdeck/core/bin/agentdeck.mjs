@@ -13,6 +13,12 @@ if (major < 24) {
   process.exit(1);
 }
 
+try {
+  import.meta.resolve("tsx/esm/api");
+} catch {
+  console.error("Missing Deck Core dependencies. From the vault root run npm --prefix .agentdeck/core ci and retry.");
+  process.exit(1);
+}
 const { register } = await import("tsx/esm/api");
 register();
 await import("../src/cli.ts");

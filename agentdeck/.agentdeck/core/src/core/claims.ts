@@ -1,16 +1,17 @@
-import { deckLabels, resolveDeckLang } from "./i18n.js";
+import { coordinatorExecutionError } from "./card-policy.js";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   evaluateClaimPolicy,
-  findVaultCard,
+  listVaultCards,
+  matchVaultCard,
   listSuggestedCards,
   loadCardPolicy,
 } from "./card-policy.js";
 import { openDatabase } from "./database.js";
+import { freshTaskRuns, readExecutionConfig } from "./execution.js";
 import { patternWithinScope } from "./scope.js";
 import { CLAIM_REFUSED_STATUSES } from "./status-contract.js";
 import { taskVault } from "./task-codes.js";
@@ -24,6 +25,7 @@ export interface AgentDeckClaim {
   taskId?: string;
   cardRef?: string;
   sourceRoot?: string;
+  executionRunId?: number;
   path: string;
   intent: string;
   createdAt: string;
@@ -38,6 +40,7 @@ interface ClaimRow {
   task_id: string | null;
   card_ref?: string | null;
   task_source_root?: string | null;
+  execution_run_id?: number | null;
   path_pattern: string;
   intent: string;
   created_at: string;
@@ -53,12 +56,36 @@ function fromRow(row: ClaimRow): AgentDeckClaim {
     taskId: row.task_id ?? undefined,
     cardRef: row.card_ref ?? undefined,
     sourceRoot: row.task_source_root ?? undefined,
+    executionRunId: row.execution_run_id ?? undefined,
     path: row.path_pattern,
     intent: row.intent,
     createdAt: row.created_at,
     heartbeatAt: row.heartbeat_at,
     expiresAt: row.expires_at,
   };
+}
+
+function activeExecutionRunIdForClaim(
+  database: DatabaseSync,
+  input: ClaimInput,
+  taskId: string | undefined,
+  agent: string,
+): number | undefined {
+  if (!taskId) return undefined;
+  const fresh = freshTaskRuns(database, { config: readExecutionConfig(input.projectRoot ?? process.cwd()) }).filter((run) =>
+    run.task_id === taskId && run.agent.trim().toLowerCase() === agent.trim().toLowerCase());
+  if (input.interactive) {
+    const sessionId = input.sessionId?.trim() || "";
+    const kind = (run: typeof fresh[number]) => String(run.execution_kind || "unknown").toLowerCase();
+    const candidates = fresh.filter((run) =>
+      ["interactive", "review", "unknown"].includes(kind(run)) &&
+      (sessionId ? run.session_id === sessionId : !run.session_id));
+    candidates.sort((left, right) => right.id - left.id);
+    return candidates[0]?.id;
+  }
+  const dispatch = fresh.filter((run) => String(run.execution_kind || "unknown").toLowerCase() === "dispatch");
+  dispatch.sort((left, right) => right.id - left.id);
+  return dispatch[0]?.id;
 }
 
 export function claimOwnerKey(agent: string, taskId?: string, sessionId?: string): string {
@@ -152,7 +179,7 @@ export function claimPatternsOverlap(left: string, right: string): boolean {
 function canonicalRoot(dir: string): string {
   const absolute = resolve(dir);
   try {
-    return realpathSync(absolute).replaceAll("\\", "/");
+    return realpathSync.native(absolute).replaceAll("\\", "/");
   } catch {
     return absolute.replaceAll("\\", "/");
   }
@@ -195,6 +222,8 @@ function expiresAt(ttlSeconds: number): string {
 }
 
 export interface ClaimInput {
+  /** Interactive MCP sessions keep ownership even when the card has a DB row. */
+  interactive?: boolean;
   agent: string;
   sessionId?: string;
   paths: string[];
@@ -223,93 +252,11 @@ function taskScopeAndRoot(
   };
 }
 
-const CLAIM_PROMOTE_STATUSES = new Set(["pending", "todo", "open"]);
-const REVIEW_BADGE_LABELS: Record<string, string> = {
-  pending: "◷ 待审",
-  passed: "✓ 已通过",
-  failed: "× 未通过",
-};
-
-function formatLocalTimestamp(date: Date): { full: string; short: string } {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const yyyy = date.getFullYear();
-  const mm = pad(date.getMonth() + 1);
-  const dd = pad(date.getDate());
-  const hh = pad(date.getHours());
-  const mi = pad(date.getMinutes());
-  const ss = pad(date.getSeconds());
-  return {
-    full: `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`,
-    short: `${mm}-${dd} ${hh}:${mi}`,
-  };
-}
-
-function promoteCardOnClaim(cardPath: string, agent: string, vaultRoot: string | undefined): void {
-  if (!existsSync(cardPath)) return;
-  const raw = readFileSync(cardPath, "utf8");
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n([\s\S]*))?$/.exec(raw);
-  if (!match) return;
-  let frontmatter: Record<string, unknown>;
-  try {
-    const parsed = parseYaml(match[1]!);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
-    frontmatter = parsed as Record<string, unknown>;
-  } catch {
-    return;
-  }
-  const currentStatus = String(frontmatter.status ?? "").trim().toLowerCase();
-  if (!CLAIM_PROMOTE_STATUSES.has(currentStatus)) return;
-
-  const { full, short } = formatLocalTimestamp(new Date());
-  frontmatter.status = "in_progress";
-  if (agent && agent !== "unknown") {
-    frontmatter.agent = agent;
-  }
-  frontmatter.updated_at = full;
-
-  let body = match[2] ?? "";
-  const labels = Object.values(deckLabels).find(labels => body.split(/\r?\n/).includes("# " + labels.overview)) ??
-    deckLabels[resolveDeckLang({ vaultRoot })];
-  const statusLabel = labels.statusLabels.in_progress;
-  const updatedLabel = new RegExp("(<b>" + labels.updated + "</b>\\s*)[^<]*");
-  const statusField = new RegExp("(<b>" + labels.status + "</b>\\s*)[^<]*");
-  body = body.replace(
-    /^<!-- ad:meta -->\r?\n([\s\S]*?)^<!-- \/ad:meta -->/m,
-    (_block, inner: string) => {
-      let updated = inner
-        .replace(/data-focus="(?!alert")[^"]*"/, 'data-focus="next"')
-        .replace(/data-status="[^"]*"/, 'data-status="in_progress"')
-        .replace(statusField, "$1" + statusLabel.replace(/^\S+\s+/, ""))
-        .replace(updatedLabel, `$1${short}`);
-      return `<!-- ad:meta -->\n${updated.trimEnd()}\n<!-- /ad:meta -->`;
-    },
-  );
-  const reviewKey = String(frontmatter.review_status ?? "").trim().toLowerCase();
-  const reviewLabels = labels === deckLabels.zh ? REVIEW_BADGE_LABELS : labels.reviewLabels as Record<string, string>;
-  const reviewBadge = reviewLabels[reviewKey] ?? (reviewKey || "— " + labels.callouts.unknown);
-  body = body.replace(
-    /^<!-- ad:status -->\r?\n[\s\S]*?^<!-- \/ad:status -->/m,
-    `<!-- ad:status -->\n> [!ad-status] ${labels.current}\n> \`${statusLabel}\` · ${labels.callouts.review} \`${reviewBadge}\`\n<!-- /ad:status -->`,
-  );
-
-  const yamlText = stringifyYaml(frontmatter, { lineWidth: 0 }).trimEnd();
-  const updatedText = `---\n${yamlText}\n---\n${body.replace(/^\r?\n/, "")}`;
-  const tempPath = join(dirname(cardPath), `.agentdeck-claim-${process.pid}-${randomUUID()}.tmp`);
-  try {
-    writeFileSync(tempPath, updatedText, { encoding: "utf8", flag: "wx" });
-    renameSync(tempPath, cardPath);
-  } finally {
-    rmSync(tempPath, { force: true });
-  }
-}
-
 interface ResolvedClaimBinding {
   taskId?: string;
   cardRef?: string;
   scope?: string[];
   sourceRoot?: string;
-  cardPath?: string;
-  cardStatus?: string;
 }
 
 function resolveClaimBinding(
@@ -322,70 +269,44 @@ function resolveClaimBinding(
   const ref = explicitTaskId ?? explicitTaskRef;
   if (!ref) return {};
 
-  const directTask = taskScopeAndRoot(database, ref);
-  if (directTask.status) {
-    if (directTask.status === "cancelled") {
-      throw new Error(
-        `Claim refused: task "${ref}" is cancelled and cannot accept claims. Create a new task or continue a valid active task.`,
-      );
-    }
-    if (CLAIM_REFUSED_STATUSES.has(directTask.status)) {
-      throw new Error(
-        `Claim refused: task "${ref}" is ${directTask.status}. Reopen/continue it with reply or delegate a new task before claiming.`,
-      );
-    }
-    const vaultCard = vaultRoot ? findVaultCard(vaultRoot, ref) : undefined;
-    return {
-      taskId: ref,
-      cardRef: explicitTaskRef ?? (vaultCard?.code || undefined),
-      scope: directTask.scope,
-      sourceRoot: directTask.sourceRoot,
-    };
+  const cards = vaultRoot ? listVaultCards(vaultRoot) : [];
+  const card = matchVaultCard(cards, ref, vaultRoot);
+  if (explicitTaskId && explicitTaskRef && explicitTaskId !== explicitTaskRef &&
+      matchVaultCard(cards, explicitTaskRef, vaultRoot)?.taskId !== explicitTaskId) {
+    throw new Error("Claim refused: taskId and taskRef do not identify the same task.");
   }
-
-  const card = vaultRoot ? findVaultCard(vaultRoot, ref) : undefined;
-  if (card) {
-    if (card.taskId) {
-      const linkedTask = taskScopeAndRoot(database, card.taskId);
-      if (linkedTask.status) {
-        if (linkedTask.status === "cancelled") {
-          throw new Error(
-            `Claim refused: task "${card.code || ref}" (${card.taskId}) is cancelled and cannot accept claims. Create a new task instead.`,
-          );
-        }
-        if (CLAIM_REFUSED_STATUSES.has(linkedTask.status)) {
-          throw new Error(
-            `Claim refused: task "${card.code || ref}" is ${linkedTask.status}. Reopen/continue it with reply or delegate a new task before claiming.`,
-          );
-        }
-        return {
-          taskId: card.taskId,
-          cardRef: card.code || ref,
-          scope: linkedTask.scope,
-          sourceRoot: linkedTask.sourceRoot,
-          ...(card.status === "open" && vaultRoot
-            ? { cardPath: join(vaultRoot, card.relativePath), cardStatus: card.status }
-            : {}),
-        };
-      }
-    }
-
-    if (card.status === "cancelled") {
-      throw new Error(
-        `Claim refused: card "${card.code || ref}" is cancelled and cannot accept claims. Create a new card before claiming.`,
-      );
-    }
-    if (card.status === "closed") {
-      const displayRef = card.code || ref;
-      throw new Error(
-        `Claim refused: card "${displayRef}" is closed. Reopen/continue it first (\`agent_dispatch.py handoff --task-dir ${displayRef} --status in_progress\`) or create a new card before claiming.`,
-      );
-    }
+  if (card && card.adType !== "task") {
+    throw new Error(coordinatorExecutionError(card.code || card.relativePath, "hold a write lease"));
+  }
+  const direct = taskScopeAndRoot(database, ref);
+  if (direct.status && card?.taskId && card.taskId !== ref) {
+    throw new Error("Claim refused: ambiguous database and card identities.");
+  }
+  const id = direct.status ? ref : card?.taskId;
+  const task = direct.status ? direct : id ? taskScopeAndRoot(database, id) : undefined;
+  const status = task?.status;
+  // Only the exact live review session may hold a lease during pending acceptance.
+  const reviewing = status === "completed" && input.interactive && !!input.sessionId?.trim() &&
+    (!card || (card.status === "completed" && card.reviewStatus === "pending")) &&
+    activeExecutionRunIdForClaim(database, input, id, input.agent) !== undefined;
+  if (status && CLAIM_REFUSED_STATUSES.has(status) && !reviewing) {
+    throw new Error(
+      `Claim refused: task "${card?.code || ref}" is ${status}. Reopen/continue it with reply or delegate a new task before claiming.`,
+    );
+  }
+  // A worker can be ahead of its Markdown mirror during a new execution.
+  const worker = !input.interactive && !!explicitTaskId && !!direct.status;
+  if (!worker && !reviewing && card && CLAIM_REFUSED_STATUSES.has(card.status)) {
+    throw new Error(
+      `Claim refused: card "${card.code || ref}" is ${card.status}. Reopen/continue it first or create a new task.`,
+    );
+  }
+  if (status || card) {
     return {
-      cardRef: card.code || card.taskId || ref,
-      sourceRoot: card.workspace,
-      cardPath: vaultRoot ? join(vaultRoot, card.relativePath) : undefined,
-      cardStatus: card.status,
+      taskId: status ? id : undefined,
+      cardRef: card?.code || explicitTaskRef || card?.taskId || (card ? ref : undefined),
+      scope: task?.scope,
+      sourceRoot: task?.sourceRoot ?? card?.workspace,
     };
   }
 
@@ -448,8 +369,12 @@ function resolveVaultRoot(
 export function claimPathsInTransaction(
   database: DatabaseSync,
   input: ClaimInput,
+  _afterCommit?: Array<() => void>,
 ): AgentDeckClaim[] {
-  const paths = [...new Set(input.paths.map(normalizeClaimPath))];
+  const paths = [...new Map(input.paths.map(value => {
+    const path = normalizeClaimPath(value);
+    return [comparable(path), path];
+  })).values()];
   if (paths.length === 0) throw new Error("claim needs at least one path.");
   const agent = input.agent.trim() || "unknown";
   const intent = input.intent.trim();
@@ -477,12 +402,13 @@ export function claimPathsInTransaction(
     }
   }
 
-  const ownerKey = claimOwnerKey(agent, binding.taskId, input.sessionId);
+  const ownerKey = claimOwnerKey(agent, input.interactive && input.sessionId ? undefined : binding.taskId, input.sessionId);
   const now = new Date().toISOString();
   const expiry = expiresAt(input.ttlSeconds ?? DEFAULT_CLAIM_TTL_SECONDS);
 
   const scope = binding.scope;
-  const sourceRoot = binding.sourceRoot ?? input.sourceRoot;
+  const root = binding.sourceRoot ?? input.sourceRoot;
+  const sourceRoot = root ? canonicalRoot(root) : undefined;
   if (scope) {
     const outside = paths.find((path) => !patternWithinScope(scope, path));
     if (outside) {
@@ -497,6 +423,7 @@ export function claimPathsInTransaction(
     .prepare(
       `SELECT c.id, c.owner_key, c.agent, c.task_id, c.card_ref,
         COALESCE(c.source_root, t.source_root) AS task_source_root,
+        c.execution_run_id,
         c.path_pattern, c.intent, c.created_at, c.heartbeat_at, c.expires_at
        FROM claims c
        LEFT JOIN tasks t ON t.id = c.task_id
@@ -522,17 +449,24 @@ export function claimPathsInTransaction(
     }
   }
 
-  const removeExisting = database.prepare(
-    "DELETE FROM claims WHERE owner_key = ? AND path_pattern = ? AND source_root IS ?",
-  );
+  const replacing = new Set(paths.map(comparable));
+  const existing = database.prepare(
+    "SELECT id,path_pattern,source_root FROM claims WHERE owner_key = ?",
+  ).all(ownerKey);
+  const removeExisting = database.prepare("DELETE FROM claims WHERE id = ?");
+  for (const row of existing) {
+    if (!replacing.has(comparable(String(row.path_pattern)))) continue;
+    const prior = row.source_root ? canonicalRoot(String(row.source_root)) : "";
+    if (comparable(prior) === comparable(sourceRoot ?? "")) removeExisting.run(row.id!);
+  }
+  const executionRunId = activeExecutionRunIdForClaim(database, input, binding.taskId, agent);
   const insert = database.prepare(
     `INSERT INTO claims (
-      id, owner_key, agent, task_id, card_ref, source_root, path_pattern, intent,
+      id, owner_key, agent, task_id, card_ref, source_root, execution_run_id, path_pattern, intent,
       created_at, heartbeat_at, expires_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const inserted = paths.map((path) => {
-    removeExisting.run(ownerKey, path, sourceRoot ?? null);
     const claim: AgentDeckClaim = {
       id: `claim-${randomUUID()}`,
       ownerKey,
@@ -540,6 +474,7 @@ export function claimPathsInTransaction(
       taskId: binding.taskId,
       cardRef: binding.cardRef,
       sourceRoot,
+      executionRunId,
       path,
       intent,
       createdAt: now,
@@ -553,6 +488,7 @@ export function claimPathsInTransaction(
       claim.taskId ?? null,
       claim.cardRef ?? null,
       claim.sourceRoot ?? null,
+      claim.executionRunId ?? null,
       claim.path,
       claim.intent,
       claim.createdAt,
@@ -561,9 +497,8 @@ export function claimPathsInTransaction(
     );
     return claim;
   });
-  if (binding.cardPath && binding.cardStatus && CLAIM_PROMOTE_STATUSES.has(binding.cardStatus.toLowerCase())) {
-    promoteCardOnClaim(binding.cardPath, agent, vaultRoot);
-  }
+  // A lease is coordination evidence, never an execution event: it must not change
+  // card status, owner, model or recorded execution in Markdown or SQLite.
   return inserted;
 }
 
@@ -622,13 +557,12 @@ export function heartbeatClaims(input: {
   const expiry = expiresAt(input.ttlSeconds ?? DEFAULT_CLAIM_TTL_SECONDS);
   const database = openDatabase(projectRoot);
   try {
-    database.prepare("DELETE FROM claims WHERE expires_at <= ?").run(now);
     const result = database
       .prepare(
         `UPDATE claims SET heartbeat_at = ?, expires_at = ?
-         WHERE owner_key = ?`,
+         WHERE owner_key = ? AND expires_at > ?`,
       )
-      .run(now, expiry, ownerKey);
+      .run(now, expiry, ownerKey, now);
     return Number(result.changes);
   } finally {
     database.close();
@@ -653,25 +587,19 @@ export function releaseClaims(input: {
   try {
     const kept =
       input.keepScope && input.taskId ? (taskScopeAndRoot(database, input.taskId).scope ?? []) : [];
-    const keptClause = kept.length
-      ? ` AND path_pattern NOT IN (${kept.map(() => "?").join(", ")})`
-      : "";
-    if (!paths || paths.length === 0) {
-      return Number(
-        database
-          .prepare(`DELETE FROM claims WHERE owner_key = ?${keptClause}`)
-          .run(ownerKey, ...kept).changes,
-      );
-    }
-    const placeholders = paths.map(() => "?").join(", ");
-    return Number(
-      database
-        .prepare(
-          `DELETE FROM claims WHERE owner_key = ? AND path_pattern IN (${placeholders})${keptClause}
-           AND (? IS NULL OR source_root IS NULL OR source_root = ?)`,
-        )
-        .run(ownerKey, ...paths, ...kept, input.sourceRoot ?? null, input.sourceRoot ?? null).changes,
-    );
+    const root = input.sourceRoot ? comparable(canonicalRoot(input.sourceRoot)) : undefined;
+    const wanted = new Set(paths?.map(comparable));
+    const protectedPaths = new Set(kept.map(comparable));
+    // Match the same root semantics as conflict detection, including legacy rows
+    // stored with a different slash convention.
+    database.function("matches_lease", (pattern, source) => {
+      const path = comparable(String(pattern));
+      if (protectedPaths.has(path) || (wanted.size && !wanted.has(path))) return 0;
+      return !root || !source || comparable(canonicalRoot(String(source))) === root ? 1 : 0;
+    });
+    return Number(database.prepare(
+      "DELETE FROM claims WHERE owner_key = ? AND matches_lease(path_pattern, source_root)",
+    ).run(ownerKey).changes);
   } finally {
     database.close();
   }
@@ -689,6 +617,7 @@ export function listActiveClaims(
       .prepare(
         `SELECT c.id, c.owner_key, c.agent, c.task_id, c.card_ref,
           COALESCE(c.source_root, t.source_root) AS task_source_root,
+          c.execution_run_id,
           c.path_pattern, c.intent, c.created_at, c.heartbeat_at, c.expires_at
          FROM claims c
          LEFT JOIN tasks t ON t.id = c.task_id

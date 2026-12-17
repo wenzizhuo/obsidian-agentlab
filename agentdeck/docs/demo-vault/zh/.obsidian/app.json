@@ -1,9 +1,0 @@
-{
-  "defaultViewMode": "preview",
-  "readableLineLength": true,
-  "foldHeading": true,
-  "foldIndent": true,
-  "userIgnoreFilters": [
-    "/^(?:AGENTS|CLAUDE)\\.md$/"
-  ]
-}

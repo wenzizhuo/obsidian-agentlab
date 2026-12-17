@@ -74,6 +74,9 @@ test("validates status metadata and rejects stale updates by revision", async (t
   assert.equal(running.refId, "external-7");
   assert.deepEqual(listCommands({ taskId: input.taskId, status: "running", refId: "external-7" }, projectRoot), [running]);
   assert.deepEqual(listCommands({ taskId: input.taskId, status: "staged", refId: "external-7" }, projectRoot), []);
+  assert.throws(() => updateCommand(staged.id, {
+    revision: 2, status: "completed", refId: "unrelated-job",
+  }, projectRoot), /refId conflict/);
   const failed = updateCommand(staged.id, {
     revision: 2, status: "failed", refId: null, resultSummary: "External submission rejected.",
   }, projectRoot);

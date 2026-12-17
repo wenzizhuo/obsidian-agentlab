@@ -99,6 +99,7 @@ test("the dashboard snapshot shows tasks, agents, claims, notices, progress, and
   const [task] = state.tasks;
   assert.equal(task?.title, "Build the dashboard demo");
   assert.equal(task?.status, "completed");
+  assert.equal(task?.executionActive, false);
   assert.deepEqual(task?.lineage, ["test", "fake"]);
   assert.equal(task?.usage.runs, 1);
   assert.deepEqual(state.usageByAgent, [
@@ -110,6 +111,7 @@ test("the dashboard snapshot shows tasks, agents, claims, notices, progress, and
   assert.equal(state.notices[0]?.kind, "handoff");
   assert.equal(state.progress[0]?.note, "Halfway there");
   assert.equal(state.totals.activeClaims, 1);
+  assert.equal(state.totals.activeTasks, 0, "completed work and its residual claim are not active execution");
 });
 
 test("looking at the dashboard never delivers notices or changes anything", async () => {

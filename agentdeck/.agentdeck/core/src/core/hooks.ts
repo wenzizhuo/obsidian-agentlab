@@ -1,3 +1,5 @@
+import { cardFolders } from "./i18n.js";
+import { COORDINATOR_CARD_KINDS } from "./status-contract.js";
 import cardCodeFormat from "./card-code-format.json" with { type: "json" };
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -6,9 +8,11 @@ const HOOK_NAME = "agentdeck-claim-guard.mjs";
 const HOOK_COMMAND = "${CLAUDE_PROJECT_DIR}/.claude/hooks/agentdeck-claim-guard.mjs";
 const PRIME_HOOK_NAME = "agentdeck-session-prime.mjs";
 const PRIME_HOOK_COMMAND = "${CLAUDE_PROJECT_DIR}/.claude/hooks/agentdeck-session-prime.mjs";
+const EXECUTION_HOOK_NAME = "agentdeck-execution-hook.mjs";
+const EXECUTION_HOOK_COMMAND = "${CLAUDE_PROJECT_DIR}/.claude/hooks/agentdeck-execution-hook.mjs";
 
 const HOOK_SOURCE = `#!/usr/bin/env node
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -159,6 +163,14 @@ if (matchingClaims.length === 0) {
     ". Call the Deck Core claim tool for this file first (with taskRef/taskId or trivial=true if eligible)." + (session && !taskId ? " Use sessionId " + session + "." : "")
   );
 }
+const vault = resolve(process.env.AGENTDECK_OBSIDIAN_DIR || binding.AGENTDECK_OBSIDIAN_DIR || projectRoot);
+try {
+  if (coordinatorBinding(vault, [taskId, ...matchingClaims.flatMap(claim => [claim.task_id, claim.card_ref])])) {
+    block("Deck Core blocked an edit because a coordinator card cannot hold a write lease. Claim against an execution task card.");
+  }
+} catch (error) {
+  block("Deck Core could not verify the card kind: " + (error?.message || String(error)));
+}
 const hasTaskBoundClaim = matchingClaims.some((claim) => Boolean(claim.task_id || claim.card_ref));
 if (!hasTaskBoundClaim) {
   const defaultRequire = ["src/**", "test/**", ".agentdeck/**"];
@@ -193,6 +205,32 @@ function block(reason) {
   if (antigravity) console.log(JSON.stringify({ decision: "deny", reason }));
   console.error(reason);
   process.exit(2);
+}
+
+
+function coordinatorBinding(vault, references) {
+  const identities = new Set(references.filter(Boolean).map(value => normalize(String(value)).toLowerCase().replace(/\\.md$/, "")));
+  if (!identities.size) return false;
+  const coordinatorKinds = ${JSON.stringify(COORDINATOR_CARD_KINDS)};
+  const folders = ${JSON.stringify(cardFolders)};
+  function containsCoordinator(folder) {
+    if (!existsSync(folder)) return false;
+    return readdirSync(folder, { withFileTypes: true }).some(entry => {
+      const target = resolve(folder, entry.name);
+      if (entry.isDirectory()) return containsCoordinator(target);
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) return false;
+      const header = /^\\uFEFF?---\\r?\\n([\\s\\S]*?)\\r?\\n---(?=\\r?\\n|$)/.exec(readFileSync(target, "utf8"));
+      if (!header) return false;
+      function field(key) {
+        return new RegExp("^" + key + ":[ \\t]*([^\\r\\n]*)", "m").exec(header[1])?.[1].trim().replace(/^['"]|['"]$/g, "");
+      }
+      if (!coordinatorKinds.includes(field("ad_type"))) return false;
+      const fileStem = entry.name.replace(/\\.md$/i, "");
+      return [field("task_id"), field("code"), fileStem, relative(vault, target)]
+        .some(value => value && identities.has(normalize(value).toLowerCase().replace(/\\.md$/, "")));
+    });
+  }
+  return folders.some(folder => containsCoordinator(resolve(vault, folder)));
 }
 
 function joinPath(...parts) {
@@ -325,6 +363,157 @@ try {
 process.exit(0);
 `;
 
+const EXECUTION_HOOK_SOURCE = `#!/usr/bin/env node
+// Deck Core execution lifecycle hook. Observation comes from real tool/lifecycle events,
+// never from a timer, model call, read, or bare lease.
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+
+function readJson(path) {
+  try {
+    if (!existsSync(path)) return {};
+    return JSON.parse(readFileSync(path, "utf8").replace(/^\\uFEFF/, ""));
+  } catch {
+    return {};
+  }
+}
+
+function normalize(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+async function main() {
+  const forced = process.argv[2] || "";
+  let input = "";
+  for await (const chunk of process.stdin) input += chunk;
+  let event = {};
+  try { event = input.trim() ? JSON.parse(input) : {}; } catch { return; }
+  const installation = fileURLToPath(new URL("../../", import.meta.url));
+  const claudeCfg = readJson(resolve(installation, ".mcp.json")).mcpServers?.agentdeck?.env || {};
+  const antigravityCfg = readJson(resolve(installation, ".agents/mcp_config.json")).mcpServers?.agentdeck?.env || {};
+  const binding = Object.keys(claudeCfg).length ? claudeCfg : antigravityCfg;
+  const workspaceRoot = resolve(
+    process.env.AGENTDECK_WORKSPACE_ROOT || binding.AGENTDECK_WORKSPACE_ROOT ||
+    process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()
+  );
+  const hubRoot = resolve(process.env.AGENTDECK_HUB_ROOT || binding.AGENTDECK_HUB_ROOT || workspaceRoot);
+  const stateDir = process.env.AGENTDECK_STATE_DIR || binding.AGENTDECK_STATE_DIR ||
+    join(hubRoot, ".agentdeck", "state");
+  const agent = normalize(
+    process.env.AGENTDECK_AGENT || binding.AGENTDECK_AGENT ||
+    (event.toolCall ? "antigravity" : event.session_id ? "claude" : "")
+  );
+  const session = String(
+    process.env.AGENTDECK_SESSION_ID || binding.AGENTDECK_SESSION_ID ||
+    (agent === "claude" ? process.env.CLAUDE_CODE_SESSION_ID || event.session_id :
+      agent === "antigravity" ? process.env.ANTIGRAVITY_CONVERSATION_ID || event.conversationId :
+      agent === "codex" ? process.env.CODEX_THREAD_ID :
+      agent === "dsh" ? process.env.DSH_SESSION_ID : "") || ""
+  ).trim();
+  if (!agent || agent === "unknown") return;
+  const phase = forced || (
+    ["Stop", "SessionEnd"].includes(event.hook_event_name) ? "finish" :
+      event.hook_event_name === "SessionStart" ? "start" : "activity"
+  );
+  const stateFile = join(
+    stateDir, "execution-hooks",
+    createHash("sha1").update(agent + "\\0" + (session || "no-session")).digest("hex") + ".json"
+  );
+  // Only explicit starts own a generation. A read, session start or newly
+  // acquired lease cannot create one. Never rediscover a newer ID on Stop.
+  if (!session) return;
+  let prior = readJson(stateFile);
+  const bound = String(process.env.AGENTDECK_TASK_ID || binding.AGENTDECK_TASK_ID || "").trim();
+  let taskRef = prior.taskRef;
+  if (phase === "finish") {
+    if (!prior.runId || !taskRef || (bound && bound !== taskRef)) return;
+  } else {
+    const dbPath = join(stateDir, "agentdeck.db");
+    if (!existsSync(dbPath)) return;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare(
+        "SELECT r.task_id,r.id,r.execution_kind FROM task_runs r JOIN tasks t ON t.id=r.task_id " +
+        "WHERE r.agent=? AND r.session_id=? AND r.status='running' " +
+        "AND ((r.execution_kind='interactive' AND t.status='running') OR " +
+        "(r.execution_kind='review' AND t.status='completed')) AND (?='' OR r.task_id=?) LIMIT 2"
+      ).all(agent, session, bound, bound);
+      if (rows.length !== 1) return;
+      const row = rows[0];
+      taskRef = row.task_id;
+      if (prior.runId !== row.id || prior.taskRef !== taskRef) {
+        prior = {taskRef, runId: row.id, kind: row.execution_kind};
+      }
+    } finally {
+      db.close();
+    }
+  }
+  if (!taskRef || !prior.runId) return;
+  const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const dispatchPy = join(hubRoot, ".agentdeck", "agent_dispatch.py");
+  if (!existsSync(dispatchPy)) return;
+  const call = (extra) => {
+    const result = spawnSync(
+      python,
+      ["-B", "-X", "utf8", dispatchPy, "execution", "--task-dir", taskRef, ...extra],
+      {
+        cwd: hubRoot,
+        env: { ...process.env, AGENTDECK_HUB_ROOT: hubRoot, AGENTDECK_STATE_DIR: stateDir },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15000,
+      }
+    );
+    if (result.status !== 0) return {};
+    try {
+      const line = String(result.stdout || "").trim().split("\\n").at(-1) || "{}";
+      return JSON.parse(line);
+    } catch {
+      return {};
+    }
+  };
+  const save = (runId) => {
+    mkdirSync(dirname(stateFile), { recursive: true });
+    writeFileSync(stateFile, JSON.stringify({
+      taskRef, kind: prior.kind, runId: runId ?? prior.runId ?? null, lastActivityAt: Date.now(), agent, session
+    }), "utf8");
+  };
+  const heartbeatMs = Number(process.env.AGENTDECK_ACTIVE_HEARTBEAT_MS) > 0
+    ? Math.max(60 * 1000, Number(process.env.AGENTDECK_ACTIVE_HEARTBEAT_MS))
+    : 5 * 60 * 1000;
+  if (phase === "start") return;
+  if (phase === "activity") {
+    if (!prior.lastActivityAt || Date.now() - Number(prior.lastActivityAt) >= heartbeatMs) {
+      const result = call([
+        "--event", "activity", "--agent", agent, "--session-id", session,
+        "--kind", prior.kind || "interactive", "--run-id", String(prior.runId),
+      ]);
+      if (result.ok && result.updated === 1) {
+        prior = { ...prior, taskRef, lastActivityAt: Date.now(), runId: result.run_id ?? prior.runId };
+        save(prior.runId);
+      }
+    }
+    return;
+  }
+  if (phase === "finish") {
+    const extra = [
+      "--event", "finish", "--agent", agent, "--session-id", session, "--run-status", "completed",
+    ];
+    if (!prior.runId) return;
+    extra.push("--kind", prior.kind || "interactive", "--run-id", String(prior.runId));
+    call(extra);
+    rmSync(stateFile, { force: true });
+  }
+}
+
+await main().catch(() => {});
+process.exit(0);
+`;
+
 interface ClaudeSettings {
   hooks?: Record<string, unknown>;
   [key: string]: unknown;
@@ -344,10 +533,18 @@ export function installSessionPrimeScript(projectRoot = process.cwd()): void {
   writeFileSync(primePath, PRIME_HOOK_SOURCE, "utf8");
 }
 
+/** Write the tool/lifecycle-driven execution hook (fail-open, no timers or model calls). */
+export function installExecutionHookScript(projectRoot = process.cwd()): void {
+  const hookPath = join(projectRoot, ".claude", "hooks", EXECUTION_HOOK_NAME);
+  mkdirSync(dirname(hookPath), { recursive: true });
+  writeFileSync(hookPath, EXECUTION_HOOK_SOURCE, "utf8");
+}
+
 export function installClaudeClaimHook(projectRoot = process.cwd()): void {
   const settingsPath = join(projectRoot, ".claude", "settings.json");
   installClaimGuardScript(projectRoot);
   installSessionPrimeScript(projectRoot);
+  installExecutionHookScript(projectRoot);
 
   let settings: ClaudeSettings = {};
   if (existsSync(settingsPath)) {
@@ -356,25 +553,44 @@ export function installClaudeClaimHook(projectRoot = process.cwd()): void {
   }
   const hooks = (settings.hooks ?? {}) as Record<string, unknown>;
   const existing = Array.isArray(hooks.PreToolUse) ? hooks.PreToolUse : [];
-  const withoutAgentDeck = existing.filter((group) => {
-    const serialized = JSON.stringify(group);
-    return !serialized.includes(HOOK_NAME);
-  });
+  const isExecutionHook = (group: unknown): boolean =>
+    JSON.stringify(group).includes(EXECUTION_HOOK_NAME);
   hooks.PreToolUse = [
-    ...withoutAgentDeck,
+    ...existing.filter((group) => {
+      const serialized = JSON.stringify(group);
+      return !serialized.includes(HOOK_NAME) && !isExecutionHook(group);
+    }),
     {
       matcher: "Edit|Write",
       hooks: [{ type: "command", command: "node", args: [HOOK_COMMAND] }],
     },
+    {
+      matcher: ".*",
+      hooks: [{ type: "command", command: "node", args: [EXECUTION_HOOK_COMMAND, "activity"] }],
+    },
   ];
   const existingStart = Array.isArray(hooks.SessionStart) ? hooks.SessionStart : [];
-  const withoutPrime = existingStart.filter((group) => !JSON.stringify(group).includes(PRIME_HOOK_NAME));
   hooks.SessionStart = [
-    ...withoutPrime,
+    ...existingStart.filter((group) =>
+      !JSON.stringify(group).includes(PRIME_HOOK_NAME) && !isExecutionHook(group)),
     {
       hooks: [{ type: "command", command: "node", args: [PRIME_HOOK_COMMAND] }],
     },
+    {
+      hooks: [{ type: "command", command: "node", args: [EXECUTION_HOOK_COMMAND, "start"] }],
+    },
   ];
+  for (const [eventName, phase] of [
+    ["PostToolUse", "activity"], ["Stop", "finish"], ["SessionEnd", "finish"],
+  ] as const) {
+    const current = Array.isArray(hooks[eventName]) ? hooks[eventName] as unknown[] : [];
+    hooks[eventName] = [
+      ...current.filter((group) => !isExecutionHook(group)),
+      {
+        hooks: [{ type: "command", command: "node", args: [EXECUTION_HOOK_COMMAND, phase] }],
+      },
+    ];
+  }
   settings.hooks = hooks;
   writeFileSync(settingsPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
 }
@@ -438,9 +654,10 @@ function removeIfEmpty(directory: string): void {
  * Undo every agent integration `init` wrote in this project, keeping the
  * user's own servers, hooks and settings. Returns the files it changed.
  */
-export function removeAgentIntegrations(projectRoot: string): string[] {
+export function removeAgentIntegrations(projectRoot: string, owned: (path: string) => boolean = () => true): string[] {
   const changed: string[] = [];
   const edit = (relativePath: string, update: (value: Record<string, unknown>) => boolean): void => {
+    if (!owned(relativePath.replaceAll("\\", "/"))) return;
     const path = join(projectRoot, relativePath);
     if (!existsSync(path)) return;
     const value = readJson(path);
@@ -468,7 +685,10 @@ export function removeAgentIntegrations(projectRoot: string): string[] {
     let touched = false;
     const hooks = value.hooks as Record<string, unknown> | undefined;
     if (hooks && Array.isArray(hooks.PreToolUse)) {
-      const kept = hooks.PreToolUse.filter((group) => !JSON.stringify(group).includes(HOOK_NAME));
+      const kept = hooks.PreToolUse.filter((group) => {
+        const serialized = JSON.stringify(group);
+        return !serialized.includes(HOOK_NAME) && !serialized.includes(EXECUTION_HOOK_NAME);
+      });
       if (kept.length !== hooks.PreToolUse.length) {
         touched = true;
         if (kept.length > 0) hooks.PreToolUse = kept;
@@ -476,11 +696,24 @@ export function removeAgentIntegrations(projectRoot: string): string[] {
       }
     }
     if (hooks && Array.isArray(hooks.SessionStart)) {
-      const kept = hooks.SessionStart.filter((group) => !JSON.stringify(group).includes(PRIME_HOOK_NAME));
+      const kept = hooks.SessionStart.filter((group) => {
+        const serialized = JSON.stringify(group);
+        return !serialized.includes(PRIME_HOOK_NAME) && !serialized.includes(EXECUTION_HOOK_NAME);
+      });
       if (kept.length !== hooks.SessionStart.length) {
         touched = true;
         if (kept.length > 0) hooks.SessionStart = kept;
         else delete hooks.SessionStart;
+      }
+    }
+    for (const eventName of ["PostToolUse", "Stop", "SessionEnd"] as const) {
+      if (!Array.isArray(hooks?.[eventName])) continue;
+      const kept = (hooks[eventName] as unknown[]).filter((group) =>
+        !JSON.stringify(group).includes(EXECUTION_HOOK_NAME));
+      if (kept.length !== (hooks[eventName] as unknown[]).length) {
+        touched = true;
+        if (kept.length > 0) hooks[eventName] = kept;
+        else delete hooks[eventName];
       }
     }
     if (hooks && Object.keys(hooks).length === 0) delete value.hooks;
@@ -500,7 +733,8 @@ export function removeAgentIntegrations(projectRoot: string): string[] {
     return true;
   });
 
-  for (const script of [HOOK_NAME, PRIME_HOOK_NAME, STATUSLINE_NAME]) {
+  for (const script of [HOOK_NAME, PRIME_HOOK_NAME, EXECUTION_HOOK_NAME, STATUSLINE_NAME]) {
+    if (!owned(".claude/hooks/" + script)) continue;
     const path = join(projectRoot, ".claude", "hooks", script);
     if (existsSync(path)) {
       rmSync(path);
@@ -535,6 +769,7 @@ export function installAntigravityIntegration(
   mkdirSync(directory, { recursive: true });
   installClaimGuardScript(projectRoot);
   installSessionPrimeScript(projectRoot);
+  installExecutionHookScript(projectRoot);
 
   const mcpPath = join(directory, "mcp_config.json");
   const mcp = readJson(mcpPath);
@@ -558,10 +793,18 @@ export function installAntigravityIntegration(
         // Antigravity runs workspace hooks from .agents/, hence the "../".
         hooks: [{ type: "command", command: `node ../.claude/hooks/${HOOK_NAME}` }],
       },
+      {
+        // Tool activity (including read-only tools) drives the 5-minute heartbeat gate.
+        matcher: ".*",
+        hooks: [{ type: "command", command: `node ../.claude/hooks/${EXECUTION_HOOK_NAME} activity` }],
+      },
     ],
     SessionStart: [
       {
         hooks: [{ type: "command", command: `node ../.claude/hooks/${PRIME_HOOK_NAME}` }],
+      },
+      {
+        hooks: [{ type: "command", command: `node ../.claude/hooks/${EXECUTION_HOOK_NAME} start` }],
       },
     ],
   };

@@ -12,8 +12,8 @@
 
 1. **只登记，不执行**：先读取本命令定义及 AgentDeck 相关卡片。完整保存用户的任务/命令原文，保留参数、引号和换行；先查重，已有同一任务时沿用原卡补充并记录变更，避免重复建卡。不得把“暂存”误当成执行授权；若匹配到正在运行的任务，不擅自暂停或变更其执行状态。
 2. **建卡与归类**：
-   - 使用 `python -B -X utf8 .agentdeck/agent_dispatch.py init --workspace "<真实工作区>" --title "<任务标题>" --agent "<端名>"` 建卡（按实际交付归入 `项目/<项目名>/` 或 `其他任务/`）。
-   - 若用户指定项目或有明确上下文，归入对应项目目录；零散或归属待确认任务归入 `其他任务/`，不强归业务项目，也不放入 `.agentdeck/commands/`。
+   - 使用 `python -B -X utf8 .agentdeck/agent_dispatch.py init --workspace "<真实工作区>" --title "<任务标题>" --agent "<端名>"` 建卡（按实际交付归入 `项目/<项目名>/` 或 `Other Tasks/`）。
+   - 若用户指定项目或有明确上下文，归入对应项目目录；零散或归属待确认任务归入 `Other Tasks/`，不强归业务项目，也不放入 `.agentdeck/commands/`。
 3. **暂存命令原文**：
    - 使用 `stage_command`（AgentDeck MCP，跨端派单卡）或 `python -B -X utf8 .agentdeck/agent_dispatch.py stage --task-dir <自建卡短号> --command "<命令原文>" --purpose "<用途>" [--cwd "<工作目录>"] [--prerequisites "<前置条件>"]`（本端卡片，写入 Deck Core SQLite 待执行命令表）登记命令；Deck Core CLI 等价入口为 `deck command stage --task <task id> --file <json>`，JSON 至少包含 `command` 与 `purpose`。命令原文、`cwd`、`env`、`purpose`、`prerequisites` 都要完整保留。
    - 若用户原始命令包含历史路径，完整保留原文并另注“待执行前核实/适配”，不静默改写原文。

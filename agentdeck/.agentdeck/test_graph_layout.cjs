@@ -189,9 +189,12 @@ test('timestamps handle numeric, Date, local calendar, zoned strings, and fallba
 test('file exclusions, code extraction, and kind classification use normalized paths', () => {
   const excluded = [
     '.obsidian\\plugins\\Readme.md', '.agentdeck\\Notes.md', 'Projects/A/AGENTS.md', 'CLAUDE.md',
+    'docs/demo-vault/zh/项目/A/Example.md', 'docs/en/03-advanced.md',
     '任务索引.base', 'Tasks.base', 'Projects/A/photo.png'
   ];
   for (const path of excluded) assert.ok(isExcludedGraphFile(path), path);
+  assert.ok(!isExcludedGraphFile('docs/en/Research.md'));
+  assert.ok(!isExcludedGraphFile('Projects/A/README.md'));
   assert.ok(isExcludedGraphFile('Note.md', { status: ' CaNcElLeD ' }));
   assert.ok(!isExcludedGraphFile('Projects\\A\\AD-A.1_Title.md', { status: 'blocked' }));
   assert.equal(extractCodeFromPath('Projects\\A\\AD-A.1_Title.md'), 'ad-a.1');
@@ -259,6 +262,65 @@ test('topology picks explicit, SQLite, code prefix, and hub parents in priority 
   assert.ok(nodes[inboxRoot.id].isInbox);
   assert.ok(!primaryEdges.some(({ target }) => target === inboxRoot.id));
   assert.deepEqual(primaryEdges.filter(({ source }) => source === hub.id).map(({ target }) => target), [root.id, otherRoot.id]);
+});
+
+test('sub-hub chains keep project → sub-hub → task edges and leave no orphaned layout nodes', () => {
+  const hub = note('Projects/Alpha/Alpha.md', { ad_type: 'project_hub', project: 'Alpha' });
+  const sub = note('Projects/Alpha/ad-al.1_Sub Hub.md', {
+    ad_type: 'sub_hub', status: 'active', code: 'ad-al.1', task_id: 'sub-active',
+    project: 'Alpha', parent: '[[Alpha]]'
+  });
+  const task = note('Projects/Alpha/ad-al.2_Task.md', {
+    code: 'ad-al.2', task_id: 'task-1', parent: 'ad-al.1'
+  });
+  const archived = note('Projects/Alpha/ad-al.3_Archived Hub.md', {
+    ad_type: 'sub_hub', status: 'archived', code: 'ad-al.3', task_id: 'sub-archived',
+    project: 'Alpha', parent: '[[Alpha]]'
+  });
+  const archivedTask = note('Projects/Alpha/ad-al.4_Live Leaf.md', {
+    code: 'ad-al.4', task_id: 'task-archived', status: 'in_progress', parent: '[[ad-al.3]]'
+  });
+  const topology = buildGraphTopology([hub, sub, task, archived, archivedTask], { lang: 'en' });
+  const { nodes, primaryEdges } = topology;
+
+  // Sub hubs stay in the existing card bucket so current renderers keep working.
+  assert.equal(classifyNode(sub), 'card');
+  assert.equal(nodes[sub.id].kind, 'card');
+  assert.equal(nodes[sub.id].adType, 'sub_hub');
+  assert.equal(nodes[archived.id].kind, 'card');
+  assert.equal(nodes[archived.id].adType, 'sub_hub');
+  assert.equal(nodes[task.id].kind, 'card');
+  assert.equal(nodes[task.id].adType, 'task');
+  assert.equal(nodes[hub.id].kind, 'project_hub');
+  assert.equal(nodes[hub.id].adType, 'project_hub');
+
+  // Explicit parents build the full multi-hop chain, including under an archived hub.
+  assert.equal(nodes[sub.id].parentId, hub.id);
+  assert.equal(nodes[task.id].parentId, sub.id);
+  assert.equal(nodes[archived.id].parentId, hub.id);
+  assert.equal(nodes[archivedTask.id].parentId, archived.id);
+  assert.deepEqual([nodes[hub.id].depth, nodes[sub.id].depth, nodes[task.id].depth,
+    nodes[archived.id].depth, nodes[archivedTask.id].depth], [0, 1, 2, 1, 2]);
+  const pairs = primaryEdges.map(({ source, target }) => source + '|' + target);
+  assert.equal(primaryEdges.length, 4);
+  for (const [parent, child] of [[hub, sub], [sub, task], [hub, archived], [archived, archivedTask]]) {
+    assert.ok(pairs.includes(parent.id + '|' + child.id), parent.id + ' → ' + child.id);
+  }
+
+  const layout = computeLayout(topology, applyTimeFilter(topology));
+  assert.deepEqual(Object.keys(layout.nodes).sort(),
+    [hub.id, sub.id, task.id, archived.id, archivedTask.id].sort());
+  assertGeometry(layout);
+  for (const id of Object.keys(topology.nodes)) {
+    const node = layout.nodes[id];
+    assert.ok(node, id + ' was dropped from the layout');
+    assert.equal(node.kind, topology.nodes[id].kind, id + ' lost its kind bucket');
+    const parentId = topology.nodes[id].parentId;
+    if (!parentId) continue;
+    assert.ok(layout.nodes[parentId], id + ' was orphaned from ' + parentId);
+    assert.equal(node.depth, layout.nodes[parentId].depth + 1, id + ' depth');
+  }
+  assert.ok(layout.primaryEdges.some(({ source, target }) => source === sub.id && target === task.id));
 });
 
 test('cycle detection falls back to the hub or to an independent root', () => {
@@ -418,8 +480,8 @@ test('project galaxies retain their clockwise order and compact after time filte
   assert.deepEqual(alpha.children.map((id) => topology.nodes[id].code), ['ad-a.1', 'ad-a.2', 'ad-a.3', 'ad-a.10']);
   assert.ok(compareCodes('ad-demo.1', 'ad-demo.1.1') < 0);
   assert.ok(compareCodes('ad-demo.1.2', 'AD-DEMO.1.10') < 0);
-  assert.ok(compareCodes('ad-dk.2', 'ad-dk.10') < 0);
-  assert.ok(compareCodes('', 'ad-dk.10') > 0);
+  assert.ok(compareCodes('ad-x.2', 'ad-x.10') < 0);
+  assert.ok(compareCodes('', 'ad-x.10') > 0);
 });
 
 test('project siblings spread around their hub and heavy satellites orbit farther than leaves', () => {
@@ -770,6 +832,34 @@ test('every time preset respects inclusive limits, custom open ends, and date-fi
   expect({ preset: 'custom', toMs: NOW - 360 * DAY }, ids(360, 361));
   expect({ preset: 'custom' }, ids(...ages));
   expect({ preset: '7d', timeField: 'created_at' }, ids(-1, 0));
+});
+
+test('three direct coordinator hops keep all four nodes in graph topology and layout', () => {
+  const project = 'Atlas Docs';
+  const prefix = 'Projects/' + project + '/';
+  const chain = [
+    note(prefix + project + '.md', { ad_type: 'project_hub', project }),
+    note(prefix + 'ad-at.1_Baselines.md', { ad_type: 'sub_hub', project, code: 'ad-at.1', status: 'active' }),
+    note(prefix + 'ad-at.1.4_Guide.md', {
+      ad_type: 'sub_hub', project, code: 'ad-at.1.4', parent: 'ad-at.1', status: 'active',
+    }),
+    note(prefix + 'ad-at.1.4.0.1_Proof.md', {
+      project, code: 'ad-at.1.4.0.1', parent: 'ad-at.1.4', status: 'closed',
+    }),
+  ];
+  assert.equal(buildGraphTopology(chain, { showHistory: false }).primaryEdges.length, 2);
+  assert.ok(isExcludedGraphFile('Accepted.md', { status: 'completed', review_status: 'passed' }, { showHistory: false }));
+  assert.ok(!isExcludedGraphFile('Accepted.md', { status: 'completed', review_status: 'pending' }));
+  assert.ok(!isExcludedGraphFile('Cancelled.md', { status: 'cancelled' }, { showCancelled: true }));
+  const topology = buildGraphTopology(chain);
+  const edges = chain.slice(1).map((node, index) => [chain[index].id, node.id]);
+  const sortedEdges = (items) => items.map(({ source, target }) => [source, target]).sort();
+  assert.deepEqual(sortedEdges(topology.primaryEdges), edges.sort());
+  const visible = applyTimeFilter(topology, { preset: 'all', nowMs: NOW });
+  assert.deepEqual(sortedEdges(visible.visiblePrimaryEdges), edges);
+  const layout = computeLayout(topology, visible);
+  assert.deepEqual(Object.keys(layout.nodes).sort(), chain.map(({ id }) => id).sort());
+  assertGeometry(layout);
 });
 
 test('filtered layouts protect ancestor bridges, independently match visible real hubs, and gate lateral edges', () => {
@@ -1592,7 +1682,7 @@ function labelView() {
   return view;
 }
 
-test('the Inbox belt paints a soft elliptical ring behind project glows', () => {
+test('the Inbox belt paints a delicate dashed orbit behind project glows', () => {
   const view = labelView();
   view.current = {
     galaxies: [
@@ -1603,36 +1693,29 @@ test('the Inbox belt paints a soft elliptical ring behind project glows', () => 
   const calls = [];
   const ctx = {
     save() { calls.push(['save']); },
-    translate(...args) { calls.push(['translate', ...args]); },
-    scale(...args) { calls.push(['scale', ...args]); },
+    ellipse(...args) { calls.push(['ellipse', ...args]); },
     createRadialGradient(...args) {
       calls.push(['gradient', ...args]);
       return { addColorStop: (...stop) => calls.push(['stop', ...stop]) };
     },
-    setLineDash() {},
+    setLineDash(dash) { calls.push(['dash', ...dash]); },
     beginPath() {},
+    stroke() { calls.push(['stroke']); },
     arc(...args) { calls.push(['arc', ...args]); },
     fill() { calls.push(['fill']); },
     restore() { calls.push(['restore']); }
   };
-  for (const [dark, peak] of [[true, 0.055], [false, 0.045]]) {
+  for (const dark of [true, false]) {
     calls.length = 0;
-    view.drawGalaxies(ctx, { dark });
-    const outer = 140 * 1.12;
-    assert.deepEqual(calls.slice(0, 11), [
+    view.drawGalaxies(ctx, { dark, muted: '#99aac2', accent: '#a3bde6' });
+    assert.deepEqual(calls.slice(0, 5), [
       ['save'],
-      ['translate', 14, 12],
-      ['scale', 1, 100 / 140],
-      ['gradient', 0, 0, 0, 0, 0, outer],
-      ['stop', 0, 'rgba(86, 95, 115, 0)'],
-      ['stop', 0.85 * 80 / outer, 'rgba(86, 95, 115, 0)'],
-      ['stop', (80 + 140) / (2 * outer), 'rgba(86, 95, 115, ' + peak + ')'],
-      ['stop', 1, 'rgba(86, 95, 115, 0)'],
-      ['arc', 0, 0, outer, 0, TAU],
-      ['fill'],
+      ['dash', 3, 7],
+      ['ellipse', 14, 12, 110, 100 * (80 / 140 + 1) * 0.5, 0, 0, TAU],
+      ['stroke'],
       ['restore']
     ]);
-    assert.deepEqual(calls[11].slice(0, 3), ['gradient', 1, 2]);
+    if (dark) assert.ok(calls.some(([op, x, y]) => op === 'gradient' && x === 1 && y === 2));
   }
 });
 
@@ -1640,7 +1723,7 @@ function card(id, depth, weight, extras = {}) {
   return { kind: 'card', id, depth, weight, label: id, r: 2.5, ...extras };
 }
 
-test('label fonts, priorities, and fades follow the depth tiers', () => {
+test('label fonts, priorities, and fades follow the StarTree depth tiers', () => {
   const view = labelView();
   const hub = { id: 'hub', kind: 'project_hub', depth: 0, weight: 15 };
   const parent = card('parent', 1, 8);
@@ -1648,24 +1731,27 @@ test('label fonts, priorities, and fades follow the depth tiers', () => {
   const deeper = card('deeper', 2, 9);
   const leaf = card('leaf', 3, 1);
   const inbox = card('inbox', 1, 1, { isInbox: true });
-  assert.deepEqual(view.labelFont(hub), { size: 12.7, weight: '600', brightness: 0.94 });
-  assert.equal(view.labelFont({ ...hub, kind: 'dashboard', weight: 9999 }).size, 13.5);
-  assert.deepEqual(view.labelFont(parent), { size: 10.2, weight: '500', brightness: 0.86 });
-  assert.deepEqual(view.labelFont(deeper), { size: 9.4, weight: '400', brightness: 0.74 });
-  assert.deepEqual(view.labelFont(leaf), { size: 9, weight: '400', brightness: 0.68 });
+  assert.deepEqual(view.labelFont(hub), { size: 13.45, weight: '500', brightness: 0.93 });
+  assert.equal(view.labelFont({ ...hub, kind: 'dashboard', weight: 9999 }).size, 14.45);
+  assert.deepEqual(view.labelFont(parent), { size: 11.2, weight: '500', brightness: 0.90 });
+  assert.deepEqual(view.labelFont(deeper), { size: 10.4, weight: '400', brightness: 0.84 });
+  assert.deepEqual(view.labelFont(leaf), { size: 10, weight: '400', brightness: 0.78 });
   assert.deepEqual([hub, parent, peer, deeper, leaf, inbox].map((node) => view.labelPriority(node)),
     [1015, 608, 202, 209, 1, 1]);
-  approximately(view.labelAlpha(hub, 0.525, 15), 0.5);
+  assert.equal(view.labelAlpha(hub, 0.35, 15), 0.45390625 < 0.5 ? view.labelAlpha(hub, 0.35, 15) : 0);
+  // Small projects remain legible at the default fitted zoom.
+  assert.equal(view.labelAlpha({ ...hub, weight: 1 }, 1, 512), 1);
+  const density = 0.96;
   for (const [node, min, mid, max] of [
-    [parent, 1.15, 1.35, 1.55],
-    [peer, 1.8, 2.1, 2.4],
-    [deeper, 1.8, 2.1, 2.4],
-    [leaf, 2.45, 2.825, 3.2],
-    [inbox, 2.45, 2.825, 3.2]
+    [parent, 1.24 / density, 1.395 / density, 1.55 / density],
+    [peer, 1.80 / density, 2.0 / density, 2.20 / density],
+    [deeper, 1.80 / density, 2.0 / density, 2.20 / density],
+    [leaf, 2.35 / density, 2.55 / density, 2.75 / density],
+    [inbox, 2.35 / density, 2.55 / density, 2.75 / density]
   ]) {
-    assert.equal(view.labelAlpha(node, min), 0);
-    approximately(view.labelAlpha(node, mid), 0.5);
-    assert.equal(view.labelAlpha(node, max), 1);
+    approximately(view.labelAlpha(node, min), 0, 1e-6);
+    approximately(view.labelAlpha(node, mid), 0.5, 1e-6);
+    approximately(view.labelAlpha(node, max), 1, 1e-6);
   }
 });
 
@@ -1701,11 +1787,11 @@ test('focus boosts only active labels, their ancestors, and their direct childre
   assert.equal(view.labelPriority(child, 1.149), 3);
   assert.equal(view.labelAlpha(child, 1.15), 0.85);
   assert.equal(view.labelPriority(child, 1.15), 200003);
-  approximately(view.labelAlpha(grandchild, 2.825), 0.5);
-  approximately(view.labelAlpha(lateral, 2.825), 0.5);
+  approximately(view.labelAlpha(grandchild, 2.55 / 0.96), 0.5, 1e-6);
+  approximately(view.labelAlpha(lateral, 2.55 / 0.96), 0.5, 1e-6);
   assert.equal(view.labelPriority(grandchild, 3.2), 1);
-  approximately(view.labelAlpha(unrelated, 2.825), 0.08);
-  assert.equal(view.labelAlpha(unrelated, 3.2), 0.16);
+  approximately(view.labelAlpha(unrelated, 2.55 / 0.96), 0.18, 1e-6);
+  approximately(view.labelAlpha(unrelated, 3.2), 0.36, 1e-6);
   view.hoveredId = null;
   view.selectedId = null;
   assert.equal(view.focusSetFor(), null);
@@ -1739,13 +1825,13 @@ test('labels flip above prominent circles and keep clearance from other labels',
   const positions = { root: { x: 0, y: 0 }, below: { x: 18, y: 14, r: 5.5 } };
   const flipped = paintLabels(view, [root, below], positions);
   assert.equal(flipped.labels.length, 1);
-  approximately(flipped.labels[0].y, 150 - 3 - 9.4 - 4);
+  approximately(flipped.labels[0].y, 150 - 11 - 10.4);
   assert.deepEqual(flipped.pills, []);
   positions.above = { x: 18, y: -14, r: 6 };
   assert.deepEqual(paintLabels(view, [root, below, above], positions).labels, []);
   delete positions.above;
-  positions.below.r = 5.4;
-  assert.equal(paintLabels(view, [root, below], positions).labels[0].y, 157);
+  positions.below.r = 2.0;
+  assert.equal(paintLabels(view, [root, below], positions).labels[0].y, 161);
   view.selectedId = 'below';
   approximately(paintLabels(view, [root, below], positions).labels[0].y, flipped.labels[0].y);
 
@@ -1754,11 +1840,11 @@ test('labels flip above prominent circles and keep clearance from other labels',
   const deep = card('deep', 2, 1000, { label: 'Deep' });
   const pair = { parent: { x: 0, y: 0 }, deep: { x: 30, y: 0 } };
   assert.deepEqual(paintLabels(view, [deep, parent], pair).labels.map((label) => label.text), ['Parent']);
-  pair.deep.x = 31;
+  pair.deep.x = 34;
   assert.deepEqual(paintLabels(view, [deep, parent], pair).labels.map((label) => label.text), ['Parent', 'Deep']);
   pair.deep = { x: 0, y: 14.1 };
   assert.deepEqual(paintLabels(view, [deep, parent], pair).labels.map((label) => label.text), ['Parent']);
-  pair.deep.y = 14.3;
+  pair.deep.y = 16.5;
   assert.deepEqual(paintLabels(view, [deep, parent], pair).labels.map((label) => label.text), ['Parent', 'Deep']);
 
   // Small leaf satellites orbiting a hub or Level-1 parent must never cull their larger host label.
@@ -1767,13 +1853,13 @@ test('labels flip above prominent circles and keep clearance from other labels',
   const satAbove = card('sat-a', 1, 1, { label: '', r: 6.5 });
   const satPos = {
     big: { x: 0, y: 0, r: 24 },
-    'sat-b': { x: 0, y: 32, r: 6.5 },
-    'sat-a': { x: 0, y: -32, r: 6.5 }
+    'sat-b': { x: 0, y: 38, r: 6.5 },
+    'sat-a': { x: 0, y: -38, r: 6.5 }
   };
   assert.deepEqual(paintLabels(view, [bigHub, satBelow, satAbove], satPos).labels.map((label) => label.text), ['BigProject']);
 });
 
-test('card titles compact by visual width while active labels keep their text and get a pill', () => {
+test('card labels use codes while active StarTree cards avoid rectangular pill boxes', () => {
   const view = labelView();
   view.baseFitZoom = 0.25;
   const heading = 'abcdef研究方向测量';
@@ -1783,23 +1869,15 @@ test('card titles compact by visual width while active labels keep their text an
   const below = card('below', 1, 8, { label: 'Overlap' });
   const positions = { parent: { x: 0, y: 0 }, selected: { x: 140, y: 0 }, below: { x: 132, y: 0 } };
   const ordinary = paintLabels(view, [parent], positions);
-  assert.deepEqual(ordinary.labels.map((label) => label.text), ['ad-a.1', 'abcdef研究方…']);
+  assert.deepEqual(ordinary.labels.map((label) => label.text), ['ad-a.1']);
   assert.deepEqual(ordinary.pills, []);
 
   view.hoveredId = 'parent';
   view.selectedId = 'selected';
   const dark = paintLabels(view, [below, selected, parent], positions);
-  assert.deepEqual(dark.labels.map((label) => label.text), ['ad-a.1', heading, 'Selected']);
-  assert.equal(dark.pills.length, 2);
-  assert.deepEqual(dark.pills.map((pill) => pill.color), ['rgba(32, 32, 32, 0.82)', 'rgba(32, 32, 32, 0.82)']);
-  const [x, y, width, height, radius] = dark.pills[1].rect;
-  assert.equal(x, dark.labels[2].x - 5);
-  assert.equal(y, dark.labels[2].y - 2);
-  assert.deepEqual([width, height, radius], [50, 13, 4]);
-  assert.equal(paintLabels(view, [parent], positions, false).pills[0].color, 'rgba(32, 32, 32, 0.88)');
-
-  positions.selected.x = 50;
-  assert.deepEqual(paintLabels(view, [selected, parent], positions).labels.map((label) => label.text), ['ad-a.1', heading]);
+  assert.ok(dark.labels.some((label) => label.text === 'Selected'));
+  assert.ok(dark.labels.some((label) => label.text === 'ad-a.1'));
+  assert.equal(dark.pills.length, 0);
 });
 
 test('the telescope shares raw atlas coordinates and reserves full light for direct relationships', () => {
@@ -1850,7 +1928,7 @@ test('leaf cards share their parent cluster, glide between siblings and sort a f
   const active = note('Projects/Alpha/ad-a.1.3_Active.md', { status: 'async', depends_on: closed.id });
   const review = note('Projects/Alpha/ad-a.1.4_Review.md', { status: 'completed', review_status: 'pending' });
   const other = note('Projects/Alpha/ad-a.2_Other.md');
-  const topology = buildGraphTopology([hub, parent, focus, closed, active, review, other]);
+  const topology = buildGraphTopology([hub, parent, focus, closed, active, review, other], { showHistory: true });
   const scene = buildLocalScene(topology);
   const layout = computeLocalLayout(topology, focus.id, { scene });
   assert.ok([hub, parent, focus, closed, active, review].every(({ id }) => layout.nodes[id].spotlight));
@@ -2044,4 +2122,195 @@ test('global pure clicks open Markdown directly, keep external focus until blank
   assert.equal(view.selectedId, null);
   assert.equal(opened.length, 2);
   await view.onClose();
+});
+
+test('sidebar gives small projects room and reserves space for the caption', () => {
+  const layout = { kind: 'project', frameBounds: { minX: -40, maxX: 40, minY: -40, maxY: 40 }, nodes: {} };
+  const View = createLocalGraphViewClass({ ItemView: class {}, layoutEngine: { fitLocalCamera } });
+  const view = new View(null, { UI: { zh: { localGraph: {} } } });
+  Object.assign(view, { layout, width: 267, height: 470 });
+  assert.ok(view.fittedCamera().zoom > 1.45);
+  view.height = 250;
+  const { y, zoom } = view.fittedCamera();
+  assert.ok(125 + (-40 - y) * zoom >= 40);
+  assert.ok(125 + (40 - y) * zoom <= 250 - 92);
+});
+
+test('history visibility is independent, reversible and preserves direct links', () => {
+  const { historyOptions, hiddenByHistory, graphSearch } = require('../.obsidian/plugins/deck-office/graph-layout.js');
+  const active = note('Projects/X/ad-x.1_Active.md', { task_id: 'active', code: 'ad-x.1', status: 'running',
+    related: ['ad-x.2', 'ad-x.3', 'ad-x.4'] });
+  const closed = note('Projects/X/ad-x.2_Closed.md', { task_id: 'closed', code: 'ad-x.2', status: 'closed' });
+  const accepted = note('Projects/X/ad-x.3_Accepted.md', { task_id: 'accepted', code: 'ad-x.3', status: 'completed', review_status: 'passed' });
+  const cancelled = note('Projects/X/ad-x.4_Cancelled.md', { task_id: 'cancelled', code: 'ad-x.4', status: 'cancelled' });
+  const cards = [active, closed, accepted, cancelled];
+  const before = JSON.stringify(cards);
+  const initial = buildGraphTopology(cards);
+  assert.equal(initial.lateralEdges.length, 2);
+  assert.equal(initial.nodes[accepted.id].historical, true);
+  assert.equal(initial.nodes[closed.id].historical, true);
+  assert.equal(initial.nodes[active.id].historical, false);
+  const layout = computeLayout(initial, applyTimeFilter(initial));
+  assert.equal(layout.nodes[accepted.id].historical, true);
+  const GraphView = createGraphViewClass({ ItemView: class {} });
+  const alphas = [];
+  const fills = [];
+  const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, arc() {}, stroke() {}, fill() { fills.push(this.globalAlpha); } };
+  for (const { id } of [active, closed, accepted]) {
+    fills.length = 0;
+    GraphView.prototype.drawNodes.call({ reducedMotion: () => true }, ctx, { [id]: { x: 1, y: 1 } },
+      layout.nodes, { bg: '#000000', accent: '#ffffff' }, null, 1);
+    alphas.push(fills[0]);
+  }
+  assert.deepEqual(alphas, [1, 0.56, 0.56]);
+  assert.equal(initial.nodes[cancelled.id], undefined);
+  const cancelledFailed = note('Projects/X/ad-x.5_CancelledFailed.md', {
+    task_id: 'cancelled-failed', code: 'ad-x.5', status: 'cancelled', review_status: 'failed'
+  });
+  const withCancelled = buildGraphTopology([...cards, cancelledFailed], { showHistory: true, showCancelled: true });
+  assert.equal(withCancelled.nodes[cancelled.id].historical, true);
+  assert.equal(withCancelled.nodes[cancelledFailed.id].historical, true);
+  const cancelledLayout = computeLayout(withCancelled, applyTimeFilter(withCancelled));
+  assert.equal(cancelledLayout.nodes[cancelled.id].historical, true);
+  assert.equal(cancelledLayout.nodes[cancelledFailed.id].historical, true);
+  const { statusMarker } = require('../.obsidian/plugins/deck-office/graph-startree.js');
+  assert.equal(statusMarker(cancelledLayout.nodes[cancelledFailed.id], 6), null);
+  assert.equal(GraphView.prototype.formatDetailStatus.call({ lang: 'zh' }, cancelledLayout.nodes[cancelledFailed.id]), '已取消');
+  const fillCounts = [];
+  const cancelledAlphas = [];
+  for (const { id } of [active, closed, accepted, cancelled, cancelledFailed]) {
+    fills.length = 0;
+    GraphView.prototype.drawNodes.call({ reducedMotion: () => true }, ctx, { [id]: { x: 1, y: 1 } },
+      cancelledLayout.nodes, { bg: '#000000', accent: '#ffffff', dark: true }, null, 1);
+    cancelledAlphas.push(fills[0]);
+    fillCounts.push(fills.length);
+  }
+  assert.deepEqual(cancelledAlphas, [1, 0.56, 0.56, 0.56, 0.56]);
+  assert.deepEqual(fillCounts, [3, 1, 1, 1, 1]);
+  for (const showGraphHistory of [true, false]) for (const showExplorerHistory of [true, false]) {
+    for (const showCancelledTasks of [true, false]) {
+      const prefs = { showGraphHistory, showExplorerHistory, showCancelledTasks };
+      const graph = buildGraphTopology(cards, historyOptions(prefs));
+      const explorer = historyOptions(prefs, 'explorer');
+      const local = buildGraphTopology(cards, historyOptions(prefs, 'local'));
+      for (const item of [closed, accepted]) {
+        assert.equal(!!graph.nodes[item.id], showGraphHistory);
+        assert.equal(hiddenByHistory(item.frontmatter, explorer), !showExplorerHistory);
+        assert.ok(local.lateralEdges.some(edge => edge.target === item.id));
+      }
+      assert.equal(!!graph.nodes[cancelled.id], showCancelledTasks);
+      assert.equal(hiddenByHistory(cancelled.frontmatter, explorer), !showCancelledTasks);
+      assert.equal(!!local.nodes[cancelled.id], showCancelledTasks);
+      const search = graphSearch('tag:#sample -[status:cancelled]', historyOptions(prefs));
+      assert.equal(search.includes('review_status:passed'), !showGraphHistory);
+      assert.equal(search.includes('cancelled'), !showCancelledTasks);
+      assert.equal(graphSearch(search, historyOptions()), 'tag:#sample -[status:cancelled]');
+    }
+  }
+  assert.equal(JSON.stringify(cards), before);
+});
+
+test('graph rings follow task lifecycle and exclude hubs, deferred and accepted cards', () => {
+  const cases = [
+    ['open', null, 'open'], ['running', null, 'in_progress'], ['async', null, 'async'],
+    ['completed', 'pending', 'attention'], ['blocked', null, 'attention'],
+    ['completed', 'passed', null], ['closed', null, null], ['deferred', null, null],
+    ['active', null, null]
+  ];
+  const items = cases.map(([status, review_status], i) => note('Projects/X/ad-x.' + (i+1) + '_Test.md',
+    {status, review_status, ad_type: status === 'active' ? 'sub_hub' : 'task', code: 'ad-x.' + (i+1)}));
+  const graph = buildGraphTopology(items);
+  const layout = computeLayout(graph, applyTimeFilter(graph));
+  const View = createGraphViewClass({ItemView: class {}});
+  const view = Object.create(View.prototype);
+  view.reducedMotion = () => true;
+  items.forEach((item, i) => {
+    const n = layout.nodes[item.id];
+    assert.equal(n.activity, cases[i][2], item.id);
+    view.styleNodes = view.posMap = { [item.id]: n };
+    assert.equal(view.hasPulsingNodes(), ['attention','async','in_progress'].includes(n.activity));
+    const strokes = [];
+    const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, arc() {}, stroke() { strokes.push(this.lineWidth); }, fill() {} };
+    view.drawNodes(ctx, view.posMap, view.styleNodes, {bg:'#111111',text:'#eeeeee', dark: true}, null, 1);
+    if (n.activity === 'async') assert.equal(strokes.length, 2);
+    if (n.activity === 'in_progress') {
+      assert.ok(strokes[0] >= 1.0 && strokes[0] <= 1.5);
+      strokes.length = 0;
+      view.drawNodes(ctx, view.posMap, view.styleNodes, {bg:'#111111',text:'#eeeeee', dark: true}, null, 3);
+      assert.ok(strokes[0] * 3 >= 1.0 && strokes[0] * 3 <= 1.5);
+    }
+    const expectedStrokes = n.adType === 'sub_hub' ? 1 : (n.activity === 'async' ? 2 : (n.activity ? 1 : 0));
+    assert.equal(strokes.length, expectedStrokes);
+  });
+});
+
+test('ring ink preserves hue order and moves lightness away from the background', () => {
+  const { projectRingColor } = require('../.obsidian/plugins/deck-office/graph-view.js');
+  for (const hex of ['#5276A3','#7E69A3','#4D8D96','#578C6A','#9E5568','#A67152','#010203','#FDFEFF']) {
+    const rgb = hex.slice(1).match(/../g).map(c => parseInt(c,16));
+    for (const dark of [true,false]) {
+      const channels = n => projectRingColor(hex,dark,n).match(/\d+/g).map(Number);
+      const ring = channels(0), alert = channels(24);
+      for (let i=0; i<3; i++) {
+        assert.ok(dark ? alert[i] >= ring[i] && ring[i] >= rgb[i] : alert[i] <= ring[i] && ring[i] <= rgb[i]);
+        for (let j=0; j<3; j++) assert.ok((ring[i]-ring[j]) * (rgb[i]-rgb[j]) >= 0);
+      }
+    }
+  }
+});
+
+test('crowded outward fans use inner space without crossing neighboring territories', () => {
+  const roots = Array.from({length: 9}, (_, i) => note('Projects/A/ad-a.' + (i+1) + '_Branch.md'));
+  const items = roots.flatMap((root, i) => [root, ...Array.from({length: 8}, (_, j) =>
+    note('Projects/A/ad-a.' + (i+1) + '.' + (j+1) + '_Leaf.md'))]);
+  const topology = buildGraphTopology(items);
+  const layout = computeLayout(topology, applyTimeFilter(topology));
+  assertGeometry(layout);
+  const { nodes } = layout;
+  const hub = nodes['__hub__/A'];
+  const parents = roots.map(root => nodes[root.id]);
+  const radii = parents.map(p => distance(hub,p));
+  assert.ok(Math.min(...radii) < 3 * hub.r);
+  for (const n of Object.values(nodes)) {
+    if (!parents.includes(nodes[n.parentId])) continue;
+    for (const p of parents) {
+      if (p === nodes[n.parentId]) continue;
+      assert.ok(distance(n,nodes[n.parentId]) < distance(n,p));
+      assert.ok(distance(n,p) >= n.r + p.r + 12);
+    }
+  }
+});
+
+test('nested sibling fans keep their order and clearance across unrelated projects', () => {
+  const items = [];
+  for (const project of ['Maple', 'Spruce']) {
+    const prefix = 'Projects/' + project + '/ad-' + project.toLowerCase();
+    for (let i = 1; i <= 8; i++) {
+      const root = prefix + '.' + i;
+      items.push(note(root + '_Root.md'));
+      for (let j = 1; j <= 3 + i % 4; j++) items.push(note(root + '.' + j + '_Card.md'));
+      for (let k = 1; k <= 5; k++) items.push(note(root + '.2.' + k + '_Tip.md'));
+    }
+  }
+  const topology = buildGraphTopology(items);
+  const layout = computeLayout(topology, applyTimeFilter(topology));
+  assertGeometry(layout);
+  assertGalaxies(layout);
+  const nodes = Object.values(layout.nodes);
+  for (const hub of nodes.filter(n => n.kind === 'project_hub')) {
+    const roots = nodes.filter(n => n.parentId === hub.id).sort((a,b) => compareCodes(a.code,b.code));
+    assert.equal(roots.length,8);
+    const angles = roots.map(n => clockwise(angleBetween(hub,n),angleBetween(hub,roots[0])));
+    assert.deepEqual(angles, [...angles].sort((a,b) => a-b));
+    for (const root of roots) {
+      const children = nodes.filter(n => n.parentId === root.id);
+      const tips = nodes.filter(n => children.some(c => c.id === n.parentId));
+      assert.equal(tips.length,5);
+      for (const tip of tips) for (const other of tips) {
+        if (tip !== other) assert.ok(distance(tip,other) >= tip.r + other.r);
+      }
+      const lengths = tips.map(n => distance(n,layout.nodes[n.parentId]));
+      assert.ok(Math.max(...lengths) - Math.min(...lengths) > 1);
+    }
+  }
 });

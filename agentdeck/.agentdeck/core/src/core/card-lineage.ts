@@ -1,3 +1,4 @@
+import { isCoordinatorCardKind } from "./status-contract.js";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { openDatabase } from "./database.js";
@@ -79,6 +80,7 @@ export function ensureCardTaskRow(
         meta = {};
       }
     }
+    if (isCoordinatorCardKind(meta.ad_type)) return false;
     const now = new Date().toISOString();
     const title = meta.title || input.code || input.taskId;
     const project = input.project ?? meta.project;

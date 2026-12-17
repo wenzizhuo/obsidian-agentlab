@@ -1,0 +1,1464 @@
+/* AgentDeck 笔记与工作台的版心随窗口缩放，颜色全量沿用 Obsidian 原生主题变量以兼容亮/暗色。 */
+.ad-home {
+  --file-line-width: 68rem;
+}
+
+:is(.ad-card, .ad-task, .ad-summary, .ad-transcript) {
+  --file-line-width: 44em;
+  --line-height-normal: 1.65;
+  --heading-spacing: 1.45em;
+}
+
+:is(.ad-home, .ad-card, .ad-task, .ad-summary, .ad-transcript) {
+  --link-color: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 40%, var(--text-normal));
+  --link-external-color: var(--link-color);
+  --table-header-background: var(--background-secondary);
+  --table-header-color: var(--text-normal);
+  --table-border-color: var(--background-modifier-border);
+  --code-background: var(--background-secondary);
+}
+
+.ad-home .inline-title {
+  font-size: 2.05em;
+  letter-spacing: .02em;
+  margin-block-end: .45em;
+}
+
+/* 顶部态势条与精简胶囊导航合并容器 */
+.ad-home .ad-top-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .35rem .55rem;
+  margin-block: .2rem .65rem;
+  padding: .35rem .55rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+.ad-home .ad-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+  margin: 0;
+}
+.ad-home .ad-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .28rem;
+  padding: .18rem .5rem;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ad-home .ad-nav-pills {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: .3rem;
+  flex-shrink: 0;
+}
+.ad-home a.ad-nav-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: .18rem .5rem;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-medium);
+  color: var(--text-muted);
+  text-decoration: none;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ad-home a.ad-nav-pill:hover {
+  color: var(--text-normal);
+  border-color: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 45%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 8%, var(--background-primary));
+}
+.ad-home .ad-stat-pill b {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.ad-home .ad-stat-active {
+  border-color: color-mix(in srgb, var(--ad-ink-progress, var(--text-muted)) 32%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-progress, var(--text-muted)) 7%, var(--background-secondary));
+}
+.ad-home .ad-stat-human {
+  border-color: color-mix(in srgb, var(--ad-ink-attention) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-attention) 7%, var(--background-secondary));
+}
+.ad-home .ad-stat-cmd {
+  border-color: color-mix(in srgb, var(--text-muted) 32%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--text-muted) 6%, var(--background-secondary));
+}
+.ad-home .ad-stat-async {
+  border-color: color-mix(in srgb, var(--ad-ink-async) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-async) 7%, var(--background-secondary));
+}
+.ad-home .ad-stat-deferred {
+  border-color: color-mix(in srgb, var(--ad-ink-deferred) 36%, var(--text-muted) 24%);
+  background: color-mix(in srgb, var(--ad-ink-deferred) 6%, var(--background-secondary));
+}
+.ad-home .ad-stat-done {
+  border-color: color-mix(in srgb, var(--ad-ink-success) 32%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-success) 6%, var(--background-secondary));
+}
+
+.ad-home .el-p a:is([data-href^="任务索引.base#"], [data-href^="项目/"], [data-href=".agentdeck/AGENTDECK-WORKFLOW"], [href$="AGENTDECK-WORKFLOW.md"], [href$="MAP.md"]) {
+  color: var(--text-normal);
+  text-decoration-color: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 55%, transparent);
+  text-underline-offset: .24em;
+  font-weight: var(--font-medium);
+}
+.ad-home .el-p a:hover { color: var(--text-accent-hover); }
+
+/* 点目录在原生索引外。保留库内引用，并展示可用的规范入口。 */
+.ad-home a.internal-link.is-unresolved[data-href=".agentdeck/AGENTDECK-WORKFLOW"]:has(+ a.external-link),
+.ad-home a.internal-link:not(.is-unresolved)[data-href=".agentdeck/AGENTDECK-WORKFLOW"] + a.external-link {
+  display: none;
+}
+
+.ad-home .el-h2 h2[data-heading] {
+  font-size: 1.08em;
+  font-weight: 650;
+  margin-block: 1.35rem .55rem;
+  color: var(--text-normal);
+  letter-spacing: .01em;
+}
+
+/* Bases 表格容器与行高、表头、悬停与低饱和中文药丸徽章 */
+.bases-view {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  overflow: hidden;
+  line-height: 1.55;
+}
+.bases-view .bases-table-header {
+  background: var(--background-secondary);
+  border-block-end: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+.bases-view .bases-table-row {
+  min-height: 2.35rem;
+  transition: background-color .12s ease;
+}
+.bases-view .bases-table-row:hover {
+  background: color-mix(in srgb, var(--background-modifier-hover) 55%, transparent);
+}
+.bases-view .bases-table-cell {
+  padding-block: .32rem;
+  padding-inline: .55rem;
+  vertical-align: middle;
+}
+.bases-view .bases-table-cell .internal-link {
+  color: var(--link-color);
+  text-underline-offset: .16em;
+  font-weight: 500;
+}
+
+/* 短号列等宽微徽章 */
+.bases-table-cell[data-property="formula.code_col"] {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+/* 低饱和中文药丸徽章（状态 / 复核 / 统一当前状态） */
+:is(.bases-table-cell[data-property="formula.status_badge"],
+    .bases-table-cell[data-property="formula.review_badge"],
+    .bases-table-cell[data-property="formula.current_badge"]) .bases-rendered-value {
+  display: inline-flex;
+  align-items: center;
+  padding: .12rem .55rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.35;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+}
+
+.bases-table-cell[data-property="formula.current_badge"] .bases-rendered-value {
+  border-color: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 30%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 7%, var(--background-secondary));
+}
+
+/* The same state tokens drive Bases, directory rows and workbench controls. */
+:is(.bases-table-cell[data-property="formula.status_badge"],
+    .bases-table-cell[data-property="formula.current_badge"]) .bases-rendered-value[data-ad-status] {
+  color: var(--ad-state-ink);
+  border-color: color-mix(in srgb, currentColor 32%, var(--ad-hairline));
+  background: color-mix(in srgb, currentColor 9%, var(--background-secondary));
+}
+
+/* 卡片功能区块语义色彩沿用工作台与项目中心色系，克制低饱和，兼容亮/暗色主题 */
+:root, body {
+  --ad-ink-brand: #345b70;
+  --ad-ink-progress: #30679b;
+  --ad-ink-success: #24715f;
+  --ad-ink-decision: #a64718;
+  --ad-ink-deferred: #746552;
+  --ad-ink-async: #246e78;
+  --ad-ink-attention: #865912;
+  --ad-ink-danger: #ac494d;
+  --ad-ink-collab: #66518d;
+  --ad-ink-slate: #52677e;
+  --ad-hairline: color-mix(in srgb, var(--background-modifier-border) 76%, transparent);
+  --ad-surface-quiet: color-mix(in srgb, var(--background-secondary) 72%, var(--background-primary));
+}
+.theme-dark {
+  --ad-ink-brand: #abc3d0;
+  --ad-ink-progress: #8fbbeb;
+  --ad-ink-success: #88cdb6;
+  --ad-ink-decision: #f39969;
+  --ad-ink-deferred: #bcae9f;
+  --ad-ink-async: #84c7cb;
+  --ad-ink-attention: #e3bf70;
+  --ad-ink-danger: #ee9397;
+  --ad-ink-collab: #bba9df;
+  --ad-ink-slate: #9eafc4;
+  --ad-hairline: color-mix(in srgb, var(--background-modifier-border) 82%, transparent);
+  --ad-surface-quiet: color-mix(in srgb, var(--background-secondary) 65%, var(--background-primary));
+}
+
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="open"], [data-ad-status="open"], [data-status="queued"], [data-ad-status="queued"]) { --ad-state-ink: var(--ad-ink-slate); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="active"], [data-ad-status="active"], [data-status="in_progress"], [data-ad-status="in_progress"], [data-status="running"], [data-ad-status="running"]) { --ad-state-ink: var(--ad-ink-progress); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="async"], [data-ad-status="async"]) { --ad-state-ink: var(--ad-ink-async); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="attention"], [data-ad-status="attention"], [data-status="completed"], [data-ad-status="completed"], [data-status="acceptance"], [data-ad-status="acceptance"]) { --ad-state-ink: var(--ad-ink-attention); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="decision"], [data-ad-status="decision"]) { --ad-state-ink: var(--ad-ink-decision); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="blocked"], [data-ad-status="blocked"], [data-status="review_failed"], [data-ad-status="review_failed"]) { --ad-state-ink: var(--ad-ink-danger); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="deferred"], [data-ad-status="deferred"]) { --ad-state-ink: var(--ad-ink-deferred); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="closed"], [data-ad-status="closed"], [data-status="delivered"], [data-ad-status="delivered"]) { --ad-state-ink: var(--ad-ink-success); }
+:where(.ad-workbench, .ad-live-directory, .bases-table-cell) :is([data-status="cancelled"], [data-ad-status="cancelled"], [data-status="history"], [data-ad-status="history"], [data-status="archived"], [data-ad-status="archived"]) { --ad-state-ink: var(--text-muted); }
+:is(.ad-wb-row, .ad-directory-line)[data-reason="review_failed"] { --ad-state-ink: var(--ad-ink-danger); }
+:is(.ad-wb-row, .ad-directory-line)[data-reason="decision"] { --ad-state-ink: var(--ad-ink-decision); }
+:is(.ad-wb-row, .ad-directory-line)[data-reason="handoff"] { --ad-state-ink: var(--ad-ink-attention); }
+
+.callout[data-callout="ad-recent"] {
+  --callout-color: var(--text-muted);
+  --callout-icon: lucide-history;
+}
+
+.callout[data-callout="ad-goal"] {
+  --callout-color: var(--ad-ink-brand, var(--text-muted));
+  --callout-icon: lucide-target;
+}
+.callout[data-callout="ad-acceptance"] {
+  --callout-color: var(--ad-ink-success, var(--text-muted));
+  --callout-icon: lucide-check-square;
+}
+.callout[data-callout="ad-status"] {
+  --callout-color: var(--ad-status-ink, var(--ad-ink-slate, var(--text-muted)));
+  --callout-icon: lucide-activity;
+}
+.callout[data-callout="ad-next"] {
+  --callout-color: var(--ad-ink-progress, var(--ad-link-ink, var(--text-muted)));
+  --callout-icon: lucide-arrow-right;
+}
+.callout[data-callout="ad-alert"] {
+  --callout-color: var(--ad-ink-danger, var(--color-red));
+  --callout-icon: lucide-triangle-alert;
+}
+.callout[data-callout="ad-evidence"] {
+  --callout-color: var(--ad-ink-success, var(--color-green));
+  --callout-icon: lucide-clipboard-check;
+}
+.callout[data-callout="ad-constraint"] {
+  --callout-color: var(--ad-ink-attention, var(--text-muted));
+  --callout-icon: lucide-shield;
+}
+.callout[data-callout="ad-reference"] {
+  --callout-color: var(--ad-ink-slate, var(--text-muted));
+  --callout-icon: lucide-link;
+}
+.callout[data-callout="ad-context"] {
+  --callout-color: var(--ad-ink-slate, var(--text-muted));
+  --callout-icon: lucide-database;
+}
+.callout[data-callout="ad-collab"] {
+  --callout-color: var(--ad-ink-collab, var(--text-muted));
+  --callout-icon: lucide-git-branch;
+}
+.callout[data-callout="ad-handoff"] {
+  --callout-color: var(--ad-ink-async, var(--color-cyan));
+  --callout-icon: lucide-book-open;
+}
+.callout[data-callout="ad-attachment"] {
+  --callout-color: var(--ad-ink-async, var(--color-cyan));
+  --callout-icon: lucide-paperclip;
+}
+.callout[data-callout="ad-dispatch"] {
+  --callout-color: var(--ad-ink-brand, var(--text-muted));
+  --callout-icon: lucide-send;
+}
+.callout[data-callout="ad-reply"] {
+  --callout-color: var(--ad-ink-slate, var(--text-muted));
+  --callout-icon: lucide-message-square-text;
+}
+.callout[data-callout="ad-trace"] {
+  --callout-color: var(--ad-ink-slate, var(--text-muted));
+  --callout-icon: lucide-list-tree;
+}
+.callout[data-callout="ad-command"] {
+  --callout-color: var(--ad-ink-attention, var(--color-orange));
+  --callout-icon: lucide-terminal;
+}
+.callout[data-callout="ad-model"] {
+  --callout-color: var(--ad-ink-slate, var(--text-muted));
+  --callout-icon: lucide-bot;
+}
+
+.callout[data-callout^="ad-"] {
+  border: 1px solid var(--ad-hairline, var(--background-modifier-border));
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--callout-color) 48%, var(--background-modifier-border));
+  border-radius: var(--radius-m);
+  background-color: var(--ad-surface-quiet, var(--background-secondary));
+  padding: .56em .86em;
+  margin-block: .48em;
+}
+
+.callout[data-callout^="ad-"] .callout-title {
+  gap: .42em;
+  align-items: center;
+}
+.callout[data-callout^="ad-"] .callout-icon svg {
+  width: 14px;
+  height: 14px;
+  color: color-mix(in srgb, var(--callout-color) 82%, var(--text-muted));
+}
+.callout[data-callout^="ad-"] .callout-title-inner,
+.callout[data-callout^="ad-"] .callout-content {
+  color: var(--text-normal);
+}
+.callout[data-callout^="ad-"] .callout-content > :first-child { margin-block-start: .34em; }
+.callout[data-callout^="ad-"] .callout-content > :last-child { margin-block-end: .06em; }
+
+/* 顶部概览功能区分色：以克制底色与细左轨拉开焦点层级 */
+.ad-card .callout[data-callout="ad-alert"] {
+  border-color: color-mix(in srgb, var(--ad-ink-danger) 28%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-danger) 85%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-danger) 7%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-alert"] > .callout-title .callout-title-inner {
+  color: var(--ad-ink-danger);
+  font-weight: 650;
+  font-size: .9em;
+}
+:is(.ad-card,.ad-project-hub) .callout[data-callout="ad-goal"] {
+  border-color: color-mix(in srgb, var(--ad-ink-brand) 16%, var(--ad-hairline));
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--ad-ink-brand) 65%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-brand) 3.5%, var(--background-primary));
+}
+:is(.ad-card,.ad-project-hub) .callout[data-callout="ad-goal"] > .callout-title .callout-title-inner {
+  color: color-mix(in srgb, var(--ad-ink-brand) 78%, var(--text-muted));
+  font-size: .84em;
+  font-weight: 600;
+  letter-spacing: .01em;
+}
+.ad-card .callout[data-callout="ad-status"] {
+  border-color: color-mix(in srgb, var(--ad-status-ink, var(--ad-ink-slate)) 24%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-status-ink, var(--ad-ink-slate)) 82%, transparent);
+  padding-block: .52em;
+  background: color-mix(in srgb, var(--ad-status-ink, var(--ad-ink-slate)) 6.5%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-status"] > .callout-title .callout-title-inner {
+  display: inline-flex;
+  align-items: center;
+  padding: .08rem .54rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 650;
+  color: var(--ad-status-ink, var(--text-normal));
+  border: 1px solid color-mix(in srgb, var(--ad-status-ink, var(--background-modifier-border)) 36%, var(--ad-hairline));
+  background: color-mix(in srgb, var(--ad-status-ink, var(--background-secondary)) 11%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-status"] .callout-content {
+  font-weight: 500;
+}
+.ad-card:has(.ad-meta[data-status="blocked"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="blocked"], [data-callout-metadata="blocked"]) {
+  --ad-status-ink: var(--ad-ink-danger, var(--color-red));
+}
+.ad-card:has(.ad-meta[data-status="in_progress"]) .callout[data-callout="ad-status"],
+.ad-card:has(.ad-meta[data-status="running"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="in_progress"], [data-callout-metadata="in_progress"]) {
+  --ad-status-ink: var(--ad-ink-progress, var(--color-blue));
+}
+.ad-card:has(.ad-meta[data-status="completed"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="completed"], [data-callout-metadata="completed"]) {
+  --ad-status-ink: var(--ad-ink-attention, var(--color-orange));
+}
+.ad-card:has(.ad-meta[data-status="open"]) .callout[data-callout="ad-status"],
+.ad-card:has(.ad-meta[data-status="queued"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="open"], [data-callout-metadata="open"]) {
+  --ad-status-ink: var(--ad-ink-slate, var(--text-muted));
+}
+.ad-card:has(.ad-meta[data-status="async"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="async"], [data-callout-metadata="async"]) {
+  --ad-status-ink: var(--ad-ink-async, var(--color-cyan));
+}
+.ad-card:has(.ad-meta[data-status="deferred"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="deferred"], [data-callout-metadata="deferred"]) {
+  --ad-status-ink: var(--ad-ink-deferred, var(--text-muted));
+}
+.ad-card:has(.ad-meta[data-status="closed"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="closed"], [data-callout-metadata="closed"]) {
+  --ad-status-ink: var(--ad-ink-success, var(--color-green));
+}
+.ad-card:has(.ad-meta[data-status="cancelled"]) .callout[data-callout="ad-status"],
+.callout[data-callout="ad-status"]:is([data-ad-status="cancelled"], [data-callout-metadata="cancelled"]) {
+  --ad-status-ink: var(--text-faint);
+}
+
+/* Rendered frontmatter refines the coarse Markdown status. */
+.ad-card .callout[data-callout="ad-status"][data-reason="review_failed"] { --ad-status-ink: var(--ad-ink-danger); }
+.ad-card .callout[data-callout="ad-status"][data-reason="decision"] { --ad-status-ink: var(--ad-ink-decision); }
+.ad-card .callout[data-callout="ad-status"][data-reason="delivered"] { --ad-status-ink: var(--ad-ink-success); }
+
+.ad-card .callout[data-callout="ad-next"] {
+  border-color: color-mix(in srgb, var(--ad-ink-progress) 24%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-progress) 78%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-progress) 5.5%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-next"] > .callout-title .callout-title-inner {
+  color: var(--ad-ink-progress);
+  font-size: .88em;
+  font-weight: 650;
+}
+.ad-card .callout[data-callout="ad-evidence"] {
+  border-color: color-mix(in srgb, var(--ad-ink-success) 22%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-success) 75%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-success) 5%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-evidence"] > .callout-title .callout-title-inner {
+  color: var(--ad-ink-success);
+  font-size: .88em;
+  font-weight: 650;
+}
+
+/* 底部补充细节区克制后退：约束 / 验收 / 证据 / 上下文 / 命令 */
+.ad-card .callout[data-callout="ad-constraint"] {
+  border-color: color-mix(in srgb, var(--ad-ink-attention) 20%, var(--ad-hairline));
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--ad-ink-attention) 68%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-attention) 3.5%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-constraint"] > .callout-title .callout-title-inner {
+  color: color-mix(in srgb, var(--ad-ink-attention) 82%, var(--text-normal));
+  font-size: .86em;
+  font-weight: 600;
+}
+.ad-card .callout[data-callout="ad-acceptance"] {
+  border-color: color-mix(in srgb, var(--ad-ink-success) 20%, var(--ad-hairline));
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--ad-ink-success) 68%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-success) 3.5%, var(--background-primary));
+}
+.ad-card .callout[data-callout="ad-acceptance"] > .callout-title .callout-title-inner {
+  color: color-mix(in srgb, var(--ad-ink-success) 82%, var(--text-normal));
+  font-size: .86em;
+  font-weight: 600;
+}
+.ad-card .callout[data-callout="ad-reference"] {
+  border-color: var(--ad-hairline);
+  border-inline-start: 2px solid color-mix(in srgb, var(--ad-ink-slate) 55%, var(--ad-hairline));
+  background-color: var(--ad-surface-quiet);
+}
+.ad-card .callout[data-callout="ad-reference"] > .callout-title .callout-title-inner {
+  color: var(--text-muted);
+  font-size: .86em;
+  font-weight: 600;
+}
+.ad-card .callout[data-callout="ad-context"] {
+  border-style: dashed;
+  border-color: var(--ad-hairline);
+  border-inline-start: 2px dashed color-mix(in srgb, var(--ad-ink-slate) 45%, var(--ad-hairline));
+  background: transparent;
+  padding: .42em .78em;
+}
+.ad-card .callout[data-callout="ad-context"] > .callout-title .callout-title-inner,
+.ad-card .callout[data-callout="ad-context"] > .callout-content {
+  color: var(--text-muted);
+  font-size: .86em;
+}
+.ad-card .callout :is(ul, ol) { padding-inline-start: 1.35em; }
+.ad-card .callout li + li { margin-block-start: .24em; }
+
+.callout[data-callout="ad-command"] {
+  border-inline-start: 2.5px solid color-mix(in srgb, var(--ad-ink-attention, var(--color-orange)) 70%, transparent);
+  background-color: color-mix(in srgb, var(--ad-ink-attention, var(--color-orange)) 4%, var(--background-secondary));
+}
+
+/* 独立可辨识的模型胶囊块：不并入时间标题，不打断摘要阅读 */
+.ad-card .callout[data-callout="ad-model"] {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .28em .45em;
+  width: fit-content;
+  max-width: 100%;
+  background: var(--ad-surface-quiet);
+  border: 0;
+  box-sizing: border-box;
+  border-radius: 6px;
+  box-shadow: none;
+  padding: .22em .62em;
+  margin-block: .22em .48em;
+  font-size: var(--font-ui-smaller);
+}
+.ad-card .callout[data-callout="ad-model"]:not(.is-collapsible) > .callout-title {
+  gap: .28em;
+  padding: 0;
+  margin: 0;
+}
+.ad-card .callout[data-callout="ad-model"]:not(.is-collapsible) > .callout-title .callout-icon svg {
+  width: 13px;
+  height: 13px;
+  color: var(--ad-ink-slate);
+}
+.ad-card .callout[data-callout="ad-model"]:not(.is-collapsible) > .callout-title .callout-title-inner {
+  display: none;
+}
+.ad-card .callout[data-callout="ad-model"]:has(> .callout-content ul) {
+  display: flex;
+  align-items: flex-start;
+  width: auto;
+  padding: .34em .68em;
+}
+.ad-card .callout[data-callout="ad-model"]:has(> .callout-content ul) > .callout-title {
+  padding-top: .18em;
+}
+.ad-card .callout[data-callout="ad-model"] > .callout-content {
+  color: var(--text-muted);
+  font-size: inherit;
+  line-height: 1.55;
+  padding: 0;
+  margin: 0;
+}
+.ad-card .callout[data-callout="ad-model"] > .callout-content > :first-child { margin-block-start: 0; }
+.ad-card .callout[data-callout="ad-model"] > .callout-content > :last-child { margin-block-end: 0; }
+.ad-card .callout[data-callout="ad-model"] .callout-content :is(p, ul, li) {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ad-card .callout[data-callout="ad-model"] .list-bullet {
+  display: none;
+}
+.ad-card .callout[data-callout="ad-model"] li + li {
+  margin-block-start: .2em;
+}
+.ad-card .callout[data-callout="ad-model"] li strong {
+  display: inline-block;
+  min-width: 5.8em;
+  color: var(--text-muted);
+  font-size: inherit;
+  font-weight: 550;
+}
+.ad-card .callout[data-callout="ad-model"] .callout-content code {
+  font-family: var(--font-monospace);
+  font-size: .95em;
+  font-weight: 550;
+  color: var(--text-normal);
+  background: var(--background-primary);
+  border: 1px solid var(--ad-hairline);
+  padding: .05em .38em;
+  border-radius: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* 多 Agent 协作过程 [!ad-collab]-：紫青细线折叠容器，内嵌精简行动记录与可逐条展开的原始派单/回复 */
+.ad-card .callout[data-callout="ad-collab"] {
+  border-color: color-mix(in srgb, var(--ad-ink-collab) 24%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-collab) 78%, transparent);
+  background: color-mix(in srgb, var(--ad-ink-collab) 4.5%, var(--background-primary));
+  padding: .46em .82em;
+  margin-block: .44em;
+}
+.ad-card .callout[data-callout="ad-collab"] > .callout-title {
+  gap: .45em;
+  align-items: center;
+  font-size: var(--font-ui-small);
+}
+.ad-card .callout[data-callout="ad-collab"] > .callout-title .callout-title-inner {
+  font-weight: 600;
+  color: var(--text-normal);
+}
+.ad-card .callout[data-callout="ad-collab"] > .callout-title::after {
+  content: "协作";
+  margin-inline-start: auto;
+  padding: .05rem .45rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--ad-ink-collab);
+  border: 1px solid color-mix(in srgb, var(--ad-ink-collab) 34%, var(--ad-hairline));
+  background: color-mix(in srgb, var(--ad-ink-collab) 9%, var(--background-primary));
+}
+.ad-card.ad-card-en .callout[data-callout="ad-collab"] > .callout-title::after {
+  content: "Collab";
+}
+.ad-card .callout[data-callout="ad-collab"] > .callout-content > ol,
+.ad-card .callout[data-callout="ad-collab"] > .callout-content > ul {
+  margin-block: .32em;
+}
+.ad-card .callout[data-callout="ad-collab"] .callout {
+  margin-block: .28em .46em;
+  margin-inline-start: .35em;
+  padding: .24em .68em;
+  border: 0;
+  border-inline-start: 2px solid color-mix(in srgb, var(--ad-ink-collab) 36%, var(--ad-hairline));
+  border-radius: 0;
+  background: color-mix(in srgb, var(--background-primary) 75%, transparent);
+}
+.ad-card .callout[data-callout="ad-collab"] .callout > .callout-title {
+  font-size: var(--font-ui-smaller);
+}
+
+/* 面向接手 Agent 的关键附录 [!ad-handoff]-：与协作过程明确区分，青蓝左轨 + 正常 Markdown 排版 */
+.ad-card .callout[data-callout="ad-handoff"] {
+  border-color: color-mix(in srgb, var(--ad-ink-async) 28%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-async) 84%, transparent);
+  background: color-mix(in srgb, var(--ad-ink-async) 5.5%, var(--background-primary));
+  padding: .5em .86em;
+  margin-block: .48em;
+}
+.ad-card .callout[data-callout="ad-handoff"] > .callout-title {
+  gap: .45em;
+  align-items: center;
+  font-size: var(--font-ui-small);
+}
+.ad-card .callout[data-callout="ad-handoff"] > .callout-title .callout-title-inner {
+  font-weight: 650;
+  color: var(--text-normal);
+}
+.ad-card .callout[data-callout="ad-handoff"] > .callout-title::after {
+  content: "接力附录";
+  margin-inline-start: auto;
+  padding: .05rem .48rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--ad-ink-async);
+  border: 1px solid color-mix(in srgb, var(--ad-ink-async) 38%, var(--ad-hairline));
+  background: color-mix(in srgb, var(--ad-ink-async) 11%, var(--background-primary));
+}
+.ad-card.ad-card-en .callout[data-callout="ad-handoff"] > .callout-title::after {
+  content: "Handoff";
+}
+
+/* 自由折叠完整文本归档块 [!ad-attachment]-：保持独立附件胶囊识别度 */
+.ad-card .callout[data-callout="ad-attachment"] {
+  border-color: color-mix(in srgb, var(--ad-ink-async) 22%, var(--ad-hairline));
+  border-inline-start: 3px solid color-mix(in srgb, var(--ad-ink-async) 68%, transparent);
+  background: color-mix(in srgb, var(--ad-ink-async) 4%, var(--background-primary));
+  padding: .46em .82em;
+  margin-block: .45em;
+}
+.ad-card .callout[data-callout="ad-attachment"] > .callout-title {
+  gap: .45em;
+  align-items: center;
+  font-size: var(--font-ui-small);
+}
+.ad-card .callout[data-callout="ad-attachment"] > .callout-title .callout-title-inner {
+  font-weight: 600;
+  color: var(--text-normal);
+}
+.ad-card .callout[data-callout="ad-attachment"] > .callout-title::after {
+  content: "附录";
+  margin-inline-start: auto;
+  padding: .05rem .45rem;
+  border-radius: 999px;
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.3;
+  color: var(--ad-ink-async);
+  border: 1px solid color-mix(in srgb, var(--ad-ink-async) 34%, var(--ad-hairline));
+  background: color-mix(in srgb, var(--ad-ink-async) 10%, var(--background-primary));
+}
+.ad-card.ad-card-en .callout[data-callout="ad-attachment"] > .callout-title::after {
+  content: "Attachment";
+}
+.ad-card .callout[data-callout="ad-attachment"] .callout-content > pre {
+  margin-block: .35em .15em;
+}
+
+/* 协作过程、接力附录与附件展开后保持清晰排版层级 */
+.ad-card .callout:is([data-callout="ad-collab"], [data-callout="ad-handoff"], [data-callout="ad-attachment"]) > .callout-content {
+  font-size: .94em;
+  line-height: 1.62;
+  overflow-wrap: anywhere;
+}
+.ad-card .callout:is([data-callout="ad-handoff"], [data-callout="ad-attachment"]) > .callout-content :is(h4, h5, h6) {
+  margin-block: .72em .28em;
+  font-size: .95em;
+  font-weight: 650;
+  color: var(--text-normal);
+}
+.ad-card .callout:is([data-callout="ad-collab"], [data-callout="ad-handoff"], [data-callout="ad-attachment"]) > .callout-content pre {
+  padding: .55em .75em;
+  border: 1px solid var(--ad-hairline);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  font-size: var(--font-smaller);
+  line-height: 1.5;
+  max-height: 45vh;
+  overflow: auto;
+}
+
+/* 退居次级折叠的 Prompt / 回复 / 过程细节 */
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"], [data-callout="ad-trace"]) {
+  border: 0;
+  border-inline-start: 2px solid color-mix(in srgb, var(--ad-ink-slate) 35%, var(--ad-hairline));
+  border-radius: 0;
+  background: transparent;
+  padding: .18em .65em;
+  margin-block: .26em;
+  margin-inline-start: .4em;
+}
+.ad-card .callout[data-callout="ad-dispatch"] {
+  border-inline-start-color: color-mix(in srgb, var(--ad-ink-brand) 52%, var(--ad-hairline));
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"], [data-callout="ad-trace"]) > .callout-title {
+  gap: .4em;
+  align-items: center;
+  font-size: var(--font-ui-smaller);
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"], [data-callout="ad-trace"]) > .callout-title .callout-title-inner {
+  color: var(--text-muted);
+  font-weight: 550;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"], [data-callout="ad-trace"]) > .callout-title .callout-icon svg {
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+}
+
+/* [!ad-dispatch]- / [!ad-reply]- 展开正文可读性 */
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content {
+  color: var(--text-normal);
+  font-size: .94em;
+  line-height: 1.62;
+  padding-block: .1em .05em;
+  padding-inline-start: .15em;
+  overflow-wrap: anywhere;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content > :first-child {
+  margin-block-start: .1em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content > :last-child {
+  margin-block-end: 0;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content p {
+  margin-block: .42em .5em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content :is(ul, ol) {
+  margin-block: .4em .55em;
+  padding-inline-start: 1.45em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content li {
+  margin-block: .18em;
+  padding-inline-start: .12em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content li > :is(ul, ol) {
+  margin-block: .2em .3em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content :is(h4, h5, h6) {
+  margin-block: .7em .3em;
+  font-size: var(--font-ui-small);
+  font-weight: 650;
+  color: var(--text-normal);
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content :is(pre, .table-wrapper) {
+  margin-block: .5em .65em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content pre {
+  padding: .55em .75em;
+  border: 1px solid var(--ad-hairline);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  font-size: var(--font-smaller);
+  line-height: 1.5;
+  max-height: 45vh;
+  overflow: auto;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: inherit;
+  line-height: inherit;
+  white-space: pre;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content :not(pre) > code {
+  padding: .08em .32em;
+  border: 1px solid var(--ad-hairline);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+  font-size: .92em;
+}
+.ad-card .callout:is([data-callout="ad-dispatch"], [data-callout="ad-reply"]) .callout-content blockquote {
+  margin-block: .5em;
+  padding-inline-start: .8em;
+  border-inline-start: 2px solid var(--background-modifier-border-hover);
+  color: var(--text-muted);
+}
+
+.callout[data-callout^="ad-"] .callout-title:focus-visible,
+:is(.ad-card, .ad-task, .ad-transcript) summary:focus-visible {
+  outline: 2px solid var(--ad-link-ink, var(--text-muted));
+  outline-offset: 2px;
+}
+
+:is(.ad-card, .ad-summary, .ad-task, .ad-transcript) .metadata-container {
+  --metadata-label-text-color: var(--text-muted);
+  padding-block: .3em;
+  margin-block-end: 1em;
+}
+
+/* 主页及交互页仅有样式属性时直接进入正文。任务的完整属性可滚动、折叠及编辑。 */
+:is(.ad-home, .ad-transcript).markdown-preview-view .metadata-container[data-property-count="1"]:has([data-property-key="cssclasses"]),
+:is(.ad-card, .ad-task, .ad-summary, .ad-transcript).markdown-preview-view .inline-title {
+  display: none;
+}
+:is(.ad-card, .ad-task, .ad-summary) .metadata-content {
+  max-block-size: 4.15rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+:is(.ad-card, .ad-task, .ad-summary).markdown-preview-view .metadata-property[data-property-key="cssclasses"] {
+  display: none;
+}
+:is(.ad-card, .ad-task, .ad-summary).markdown-source-view .metadata-content:focus-within {
+  max-block-size: none;
+}
+.ad-card.markdown-preview-view .metadata-container,
+.ad-card.markdown-source-view.is-live-preview .inline-title {
+  display: none;
+}
+.ad-card.markdown-source-view.is-live-preview .metadata-container {
+  margin-block: 0 .35em;
+  padding: 0;
+}
+.ad-card.markdown-source-view.is-live-preview .metadata-container:not(:hover):not(:focus-within) .metadata-content {
+  display: none;
+}
+.ad-card.markdown-source-view.is-live-preview .cm-line:not(.cm-active, .HyperMD-codeblock) > .cm-comment {
+  display: none;
+}
+.ad-card.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-meta, .ad-header, .ad-receipt),
+.ad-card.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-meta, .ad-header, .ad-receipt):hover {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ad-card.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-meta, .ad-header, .ad-receipt) .edit-block-button {
+  display: none;
+}
+
+:is(.ad-card, .ad-project-hub) .ad-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .45em .65em;
+  margin: .15rem 0 .6rem;
+}
+:is(.ad-card, .ad-project-hub) .ad-code {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  color: var(--ad-link-ink, var(--text-muted));
+  background: color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 12%, var(--background-secondary));
+  border: 1px solid color-mix(in srgb, var(--ad-link-ink, var(--text-muted)) 30%, var(--background-modifier-border));
+  border-radius: var(--radius-s);
+  padding: .12em .5em;
+  letter-spacing: .02em;
+}
+:is(.ad-card, .ad-project-hub) .ad-title {
+  font-size: 1.45em;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-normal);
+}
+:is(.ad-card, .ad-project-hub) .ad-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35em .55em;
+  margin: 0 0 .55rem;
+  padding: .45rem .6rem;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.4;
+}
+:is(.ad-card, .ad-project-hub) .ad-meta span {
+  overflow-wrap: anywhere;
+  display: inline-flex;
+  align-items: center;
+  gap: .3em;
+  padding: .14em .5em;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  background: var(--background-primary);
+}
+:is(.ad-card, .ad-project-hub) .ad-meta b { color: var(--text-muted); font-weight: 550; }
+.ad-card .ad-receipt {
+  --ad-receipt-color: var(--ad-link-ink, var(--text-muted));
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25em .4em;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: .2em .3em;
+  border: 1px solid color-mix(in srgb, var(--ad-receipt-color) 30%, var(--background-modifier-border));
+  border-radius: 1em;
+  background: color-mix(in srgb, var(--ad-receipt-color) 8%, var(--background-primary));
+  color: var(--text-normal);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.35;
+}
+.ad-card .ad-receipt[data-status="done"] { --ad-receipt-color: var(--ad-ink-success); }
+.ad-card .ad-receipt[data-status="done_with_followups"] { --ad-receipt-color: var(--ad-ink-async); }
+.ad-card .ad-receipt[data-status="partial"] { --ad-receipt-color: var(--ad-ink-attention); }
+.ad-card .ad-receipt:is([data-status="blocked"],[data-status="failed"],[data-status="orphaned"]) { --ad-receipt-color: var(--ad-ink-danger); }
+.ad-card .ad-receipt[data-status="cancelled"] { --ad-receipt-color: var(--text-muted); }
+.ad-card .ad-receipt[data-status="running"] { --ad-receipt-color: var(--ad-ink-progress); }
+.ad-card .ad-receipt[data-status="queued"] { --ad-receipt-color: var(--ad-ink-slate); }
+.ad-card .ad-receipt[data-status="paused"] { --ad-receipt-color: var(--ad-ink-deferred); }
+.ad-card .ad-receipt > span {
+  padding: .1em .55em;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 1em;
+  background: var(--background-primary);
+  overflow-wrap: anywhere;
+}
+.ad-card .ad-receipt > .ad-receipt-status {
+  border-color: color-mix(in srgb, var(--ad-receipt-color) 42%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-receipt-color) 20%, var(--background-primary));
+  font-weight: 650;
+}
+.ad-card .ad-receipt-mode {
+  font-family: var(--font-monospace);
+}
+.ad-card .ad-receipt-cause,
+.ad-card .ad-receipt-meta {
+  color: var(--text-muted);
+}
+.ad-card h2.ad-event-time,
+.ad-card .el-h2 h2[data-heading^="20"][data-heading*=":"],
+.ad-card .cm-line.HyperMD-header-2:not(.cm-active) {
+  margin-block: 1.55em .35em;
+  font: 600 .87em/1.55 var(--font-monospace);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .015em;
+  color: var(--ad-ink-slate);
+  border: 0;
+  padding: 0 0 0 1em;
+  background: radial-gradient(circle, currentColor 2.5px, transparent 3px) left center / .65em 100% no-repeat,
+    linear-gradient(to right, var(--ad-hairline), transparent) right center / max(0px, 100% - 22ch) 1px no-repeat;
+}
+.ad-card .cm-line.HyperMD-header-2:not(.cm-active) .cm-header { font:inherit; color:inherit; }
+.ad-card .el-h2 + .el-ul > ul,
+.ad-card .el-h2 + .el-p > p {
+  margin-block-start: .18em;
+}
+.ad-card .el-h2 + .el-ul > ul > li {
+  font-size: .99em;
+  line-height: 1.62;
+  color: var(--text-normal);
+}
+.ad-card .el-h3 h3[data-heading],
+.ad-card .cm-line.HyperMD-header-3 {
+  padding: .18em 0 .28em;
+  margin-block: 1em .4em;
+  border: 0;
+  border-block-end: 1px dashed var(--background-modifier-border-hover);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: .95em;
+  font-weight: 600;
+}
+.ad-card :is(.el-h3 h3, .el-h4 h4)[data-heading*="Codex"] { border-block-end-color: color-mix(in srgb, var(--color-blue) 45%, var(--background-modifier-border)); }
+.ad-card :is(.el-h3 h3, .el-h4 h4):is([data-heading*="Claude"], [data-heading*="DeepSeek"], [data-heading*="DSH"]) {
+  border-block-end-color: color-mix(in srgb, var(--text-muted) 45%, var(--background-modifier-border));
+}
+.ad-card .el-h5 h5[data-heading*="回复"],
+.ad-card .cm-line.HyperMD-header-5 {
+  margin-block: .85em .35em;
+  color: var(--text-accent);
+  font-weight: 650;
+}
+.ad-card hr {
+  border: 0;
+  border-block-start: 1px solid var(--background-modifier-border);
+  margin-block: 1.55em;
+}
+
+:is(.ad-card, .ad-task, .ad-summary, .ad-transcript) :is(pre, .table-wrapper) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+:is(.ad-card, .ad-task, .ad-transcript) details {
+  border-inline-start: 2px solid var(--background-modifier-border);
+  padding-inline-start: .85em;
+}
+:is(.ad-card, .ad-task, .ad-transcript) details > summary {
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.ad-transcript :is(h2, .cm-line.HyperMD-header-2) {
+  border-inline-start: 3px solid var(--ad-link-ink, var(--text-muted));
+  padding-inline-start: .55em;
+}
+.ad-transcript h3 {
+  margin-block-start: 1em;
+  color: var(--text-normal);
+}
+.ad-transcript hr {
+  border: 0;
+  border-block-start: 1px solid var(--background-modifier-border);
+  margin-block: 1.6em;
+}
+
+.nav-folder-title:is([data-path="项目"], [data-path="其他任务"], [data-path="Other Tasks"]),
+.nav-folder-title[data-path="项目"] + .nav-folder-children > .nav-folder > .nav-folder-title {
+  font-weight: var(--font-semibold);
+  color: var(--text-normal);
+}
+.nav-folder-title:is([data-path="项目"], [data-path="其他任务"], [data-path="Other Tasks"]) + .nav-folder-children {
+  border-inline-start: 1px solid var(--background-modifier-border);
+}
+
+@media (forced-colors: active) {
+  .callout[data-callout^="ad-"] { border-color: CanvasText; }
+}
+
+.workspace-leaf-content[data-type="file-explorer"]
+.nav-file:has(> .nav-file-title:is([data-path="AGENTS.md"],[data-path="CLAUDE.md"])) { display: none; }
+
+/* 项目枢纽页（Project Hub）与关系图谱（Graph View）视觉润色 */
+.ad-project-hub {
+  --file-line-width: 56rem;
+  --line-height-normal: 1.65;
+}
+.ad-project-hub .inline-title,
+.ad-project-hub.markdown-preview-view:has(.ad-header) .metadata-container {
+  display: none;
+}
+/* Keep wiki links in Markdown so they are indexed and editable in both views. */
+.ad-project-hub.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-header, .ad-meta, .ad-hub-breadcrumb),
+.ad-project-hub.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-header, .ad-meta, .ad-hub-breadcrumb):hover {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.ad-project-hub.markdown-source-view.is-live-preview :is(.cm-embed-block, .cm-html-embed):has(.ad-header, .ad-meta, .ad-hub-breadcrumb) .edit-block-button {
+  display: none;
+}
+.ad-project-hub.markdown-source-view.is-live-preview .cm-line:not(.cm-active, .HyperMD-codeblock) > .cm-comment {
+  display: none;
+}
+.ad-project-hub :is(p, .cm-line):has(.ad-hub-breadcrumb) {
+  color: var(--text-muted);
+  font-size: .84em;
+}
+.ad-project-hub :is(p, .cm-line):has(.ad-hub-breadcrumb) :is(.internal-link, .cm-hmd-internal-link),
+.ad-project-hub :is(p, .cm-line):has(.ad-hub-breadcrumb) .cm-hmd-internal-link > span {
+  color: var(--text-muted);
+  text-decoration: none;
+}
+.ad-project-hub :is(p, .cm-line):has(.ad-hub-breadcrumb) :is(.internal-link, .cm-hmd-internal-link):hover,
+.ad-project-hub .cm-line:has(.ad-hub-breadcrumb) .cm-hmd-internal-link:hover > span {
+  color: var(--text-normal);
+  text-decoration: none;
+}
+.ad-project-hub .ad-hub-role {
+  display: inline-block;
+  box-sizing: border-box;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s);
+  padding: .08em .42em;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-weight: 550;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.ad-project-hub .ad-hub-role-coordinator {
+  background:color-mix(in srgb, var(--ad-ink-collab) 8%, transparent);
+  color:var(--ad-ink-collab);
+  border-color:transparent;
+}
+:is(.ad-project-hub[data-hub-type="project"], .ad-project-hub [data-hub-type="project"]) .ad-header {
+  border-inline-start:3px solid color-mix(in srgb, var(--ad-project-color,var(--ad-ink-brand)) 65%, var(--text-normal));
+  padding-inline-start:.65em;
+}
+:is(.ad-project-hub[data-hub-type="project"], .ad-project-hub [data-hub-type="project"]) .ad-header .ad-hub-role { color:var(--ad-ink-brand); background:var(--ad-surface-quiet); }
+:is(.ad-project-hub[data-hub-type="coordinator"], .ad-project-hub [data-hub-type="coordinator"]) .ad-hub-breadcrumb::before {
+  content:""; display:inline-block; width:.5em; height:.5em; border-radius:50%; margin-inline-end:.45em;
+  background:color-mix(in srgb, var(--ad-project-color,var(--ad-ink-brand)) 56%, var(--text-muted));
+}
+.ad-project-hub .callout[data-callout="ad-goal"] .callout-content:empty {
+  display: none;
+}
+.ad-project-hub ul:has(> li .ad-hub-role) {
+  list-style: none;
+  padding-inline-start: 0;
+}
+.ad-project-hub li:has(.ad-hub-role) {
+  list-style: none;
+  border-radius: var(--radius-s);
+  padding: .27rem .45rem;
+  margin: .1rem 0;
+}
+.ad-project-hub .cm-line.HyperMD-list-line:has(.ad-hub-role):not(.cm-active) {
+  border-radius: var(--radius-s);
+}
+.ad-project-hub :is(li, .cm-line.HyperMD-list-line):has(.ad-hub-role):hover {
+  background: var(--background-modifier-hover);
+}
+.ad-project-hub li:has(.ad-hub-role) > .list-bullet,
+.ad-project-hub .cm-line:has(.ad-hub-role):not(.cm-active) .list-bullet {
+  visibility: hidden;
+}
+.ad-project-hub li:has(.ad-hub-role) > p {
+  margin-block: 0;
+}
+.ad-project-hub :is(li, .cm-line):has(.ad-hub-role) .ad-hub-role {
+  min-inline-size: 7ch;
+  text-align: center;
+}
+.ad-project-hub :is(li, .cm-line):has(.ad-hub-role) .ad-code {
+  display: inline-block;
+  min-inline-size: min(13ch, 100%);
+  max-inline-size: 100%;
+  overflow-wrap:anywhere;
+  margin-inline-end:.45em;
+  padding: 0 .2em;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+  font-size: .82em;
+  font-weight: 500;
+}
+.ad-project-hub :is(li, .cm-line):has(.ad-hub-role) :is(.internal-link, .cm-hmd-internal-link, .cm-hmd-internal-link > span) {
+  color: var(--text-normal);
+  text-decoration: none;
+}
+.ad-project-hub :is(li, .cm-line):has(.ad-hub-role) :is(.internal-link, .cm-hmd-internal-link, .cm-hmd-internal-link > span):hover {
+  color: var(--text-accent);
+}
+.ad-project-hub :is(h2, .HyperMD-header-2):has(.ad-hub-notes-heading) .cm-header {
+  font-size: inherit;
+  color: inherit;
+}
+.ad-project-hub :is(h2, .HyperMD-header-2:not(.cm-active)):has(.ad-hub-notes-empty) {
+  margin-block: .9rem 0;
+  color: var(--text-faint);
+}
+
+/* Legacy project templates still use these selectors. */
+.ad-project-hub .ad-hub-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  margin-block: .35rem 1rem;
+  padding: .45rem .65rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+.ad-project-hub .ad-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .28rem;
+  padding: .18rem .52rem;
+  border-radius: 999px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ad-project-hub .ad-stat-pill b {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.ad-project-hub .ad-stat-active {
+  border-color: color-mix(in srgb, var(--ad-ink-progress, var(--text-muted)) 32%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-progress, var(--text-muted)) 7%, var(--background-secondary));
+}
+.ad-project-hub .ad-stat-human {
+  border-color: color-mix(in srgb, var(--ad-ink-attention) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-attention) 7%, var(--background-secondary));
+}
+.ad-project-hub .ad-stat-async {
+  border-color: color-mix(in srgb, var(--ad-ink-async) 36%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-async) 7%, var(--background-secondary));
+}
+.ad-project-hub .ad-stat-done {
+  border-color: color-mix(in srgb, var(--ad-ink-success) 32%, var(--background-modifier-border));
+  background: color-mix(in srgb, var(--ad-ink-success) 6%, var(--background-secondary));
+}
+.ad-project-hub .callout[data-callout="ad-hub-archive"] {
+  --callout-color: 100, 116, 139;
+  --callout-icon: lucide-archive;
+  margin-block: 1rem;
+  padding: .55rem .85rem;
+  border-radius: var(--radius-m);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+.ad-project-hub .callout[data-callout="ad-hub-archive"] .callout-title {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.graph-view.color-fill-unresolved {
+  color: var(--text-faint);
+  opacity: .35;
+}
+.graph-view.color-line {
+  color: var(--background-modifier-border-hover);
+  opacity: .55;
+}
+.graph-view.color-fill-highlight {
+  color: var(--interactive-accent);
+}
+.graph-view.color-line-highlight {
+  color: var(--interactive-accent);
+}
+.graph-view.color-text {
+  color: var(--text-normal);
+}
+.graph-view.color-arrow {
+  color: var(--text-muted);
+  opacity: .72;
+}
+
+/* Keep long paths and expanded receipts inside the reading column. */
+:is(.ad-card, .ad-project-hub) :is(.ad-title, .ad-hub-breadcrumb, .internal-link, .external-link),
+.ad-card .callout:is([data-callout="ad-reply"], [data-callout="ad-trace"], [data-callout="ad-dispatch"]) .callout-content {
+  overflow-wrap: anywhere;
+}
+.ad-card .callout:is([data-callout="ad-reply"], [data-callout="ad-trace"], [data-callout="ad-dispatch"]) .callout-content pre {
+  max-height: 45vh;
+  overflow: auto;
+}
+
+/* Match dashboard hierarchy on generated project, coordinator and task pages. */
+:is(.ad-card, .ad-project-hub) {
+  --file-line-width: 54rem;
+  --heading-spacing: 1em;
+  --p-spacing: .65em;
+  --line-height-normal: 1.58;
+  --h1-size: 1.06em;
+  --h2-size: 1em;
+  --h3-size: .96em;
+  --h4-size: .92em;
+}
+:is(.ad-card, .ad-project-hub) .ad-header .ad-title { font-size: 1.46em; font-weight: 700; letter-spacing: -.01em; }
+:is(.ad-card, .ad-project-hub) .ad-header { align-items: baseline; gap: .32em .62em; margin: .25em 0 .42em; }
+:is(.ad-card, .ad-project-hub) .ad-code,
+.ad-office .ad-code {
+  background: none; border: 0; padding: 0; color: var(--text-muted);
+  font: 550 .83em var(--font-monospace); cursor: pointer;
+}
+.ad-card .ad-header .ad-code {
+  padding: .12em .48em;
+  border-radius: var(--radius-s);
+  background: color-mix(in srgb, var(--ad-ink-brand, var(--ad-link-ink)) 9%, var(--background-secondary));
+  border: 1px solid color-mix(in srgb, var(--ad-ink-brand, var(--ad-link-ink)) 22%, var(--background-modifier-border));
+  color: var(--ad-ink-brand, var(--ad-link-ink));
+}
+:is(.ad-card, .ad-project-hub) .ad-code:is(:hover,:focus-visible),
+.ad-office .ad-code:hover { color: var(--text-accent); text-decoration: underline; }
+:is(.ad-card, .ad-project-hub) :is(.ad-meta, .ad-meta span) {
+  border: 0; background: none; padding: 0; color: var(--text-muted);
+}
+:is(.ad-card, .ad-project-hub) .ad-meta { gap: .25em 1.15em; font-size: .81em; font-variant-numeric: tabular-nums; }
+.ad-card .ad-meta {
+  padding-bottom: .55rem;
+  margin-bottom: .65rem;
+  border-bottom: 1px solid var(--ad-hairline, var(--background-modifier-border));
+}
+:is(.ad-card, .ad-project-hub) .ad-meta b { font-weight: 450; color: var(--text-faint); }
+:is(.ad-card, .ad-project-hub) .ad-header .ad-hub-role { font-size: .78em; }
+.ad-card .el-h1 h1[data-heading],
+.ad-card .cm-line.HyperMD-header-1,
+.ad-project-hub :is(h2,.HyperMD-header-2),
+.ad-project-hub :is(h2,.HyperMD-header-2):has(.ad-hub-notes-heading) {
+  font-size: 1.08em; font-weight: 700; line-height: 1.45;
+  color: var(--text-normal); margin-block: 1.35em .52em;
+  border: 0; border-top: 1px solid var(--ad-hairline, var(--background-modifier-border)); padding: .75em 0 0;
+}
+.ad-card .el-h1:has(> h1[data-heading*="任务概览"], > h1[data-heading*="Task Overview"]) h1[data-heading] {
+  border-top: 0;
+  padding-top: 0;
+  margin-block-start: .75em;
+}
+.ad-card .el-h1:has(> h1[data-heading*="补充细节"], > h1[data-heading*="Details"]) ~ :is(.el-p, .el-callout, .el-table) {
+  font-size: .92em;
+}
+.ad-project-hub :is(h3,.HyperMD-header-3) { font-size: .96em; font-weight: 600; margin-block: .85em .32em; }
+.ad-project-hub :is(h4,.HyperMD-header-4) { font-size: .9em; font-weight: 550; color: var(--text-muted); }
+.ad-project-hub :is(.el-p,.el-ul,.el-ol):not(:has(.ad-header,.ad-meta,.ad-hub-role,.ad-hub-breadcrumb)) {
+  font-size: .91em; line-height: 1.62;
+}
+.ad-card .el-p:has(> p > strong:first-child + a.internal-link),
+.ad-card .el-p:has(> p > strong:first-child):has(a.internal-link) {
+  font-size: .84em; color: var(--text-muted);
+}
+.ad-card .el-p a.internal-link { text-decoration: none; }
+.ad-card .el-p a.internal-link:hover { text-decoration: underline; }
+.ad-card .callout[data-callout^="ad-"] .callout-content > p:first-child { margin-block-start:.14em; }
+.ad-card .el-hr:has(+ .el-h1) { display: none; }
+.ad-card .el-hr hr { margin: .55em 0; border-block-start-color: var(--ad-hairline); }
+.ad-card .el-hr:has(+ .el-h2 .ad-event-time) { display:none; }
+.ad-card .cm-line.HyperMD-hr:not(.cm-active) { opacity:.32; }
+.ad-card .el-p a.internal-link .ad-code { font-size: 1em; margin-inline-end: .25em; }
+.ad-project-hub :is(p,li):not(:has(.ad-hub-role)) .ad-code[data-ad-copy] { font: inherit; color: var(--text-normal); }
+.ad-project-hub :is(p,li):not(:has(.ad-hub-role)) .ad-code[data-ad-copy]:hover { text-decoration: underline; }
+.ad-office .ad-code { margin-inline-end: .65em; }
+.ad-project-hub .callout[data-callout="abstract"] {
+  background: none; border: 0; padding: .2em 0; margin: .45em 0;
+}
+.ad-project-hub .callout[data-callout="abstract"] > .callout-title {
+  color: var(--text-muted); font-size: .86em; font-weight: 550;
+}
+.ad-project-hub .callout[data-callout="abstract"] > .callout-title .callout-icon { display:none; }
+.ad-project-hub .el-h3 h3[data-heading^="原计划存档"] {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: .65em; color: var(--text-muted); font-size: .96em;
+}
+
+/* Scope the reading palette to Deck pages. Leave application chrome and project colors alone. */
+:is(.ad-home, .ad-card, .ad-project-hub, .ad-task, .ad-summary, .ad-transcript) {
+  --ad-link-ink: var(--ad-ink-brand);
+  --text-accent: var(--ad-link-ink);
+  --text-accent-hover: var(--text-normal);
+  --link-color: var(--ad-link-ink);
+  --link-color-hover: var(--text-normal);
+  --link-external-color: var(--ad-link-ink);
+  --link-external-color-hover: var(--text-normal);
+  --link-unresolved-color: var(--text-muted);
+  --checklist-done-color: var(--text-muted);
+  --checkbox-color: var(--ad-link-ink);
+}
+:is(.ad-card, .ad-project-hub) :is(.internal-link, .external-link):hover {
+  text-underline-offset: .2em;
+}
+
+.ad-project-hub .ad-header .ad-title { font-size: 1.52em; font-weight: 700; }
+.ad-project-hub .ad-header .ad-code { color:var(--text-muted); font-weight:550; }
+.ad-project-hub .el-h2 h2[data-heading], .ad-project-hub .cm-line.HyperMD-header-2 {
+  font-size: 1.14em; font-weight:700; letter-spacing:.01em;
+  margin-block:1.3em .58em; padding:.72em 0 0; border:0;
+  border-top:1px solid var(--background-modifier-border);
+}
+.ad-project-hub :is(h2,.HyperMD-header-2):is(:has(.ad-hub-notes-heading),[data-heading="结论与沉淀"],[data-heading="Conclusions & Notes"])::before {
+  content:""; display:inline-block; width:3px; height:.9em; margin-inline-end:.48em;
+  vertical-align:-.05em; background:var(--ad-ink-success); border-radius:2px;
+}
+.ad-project-hub .el-h3 h3[data-heading] { font-size:1em; font-weight:650; }
+/* Dynamic card navigation and active coordinator branches. */
+.ad-card .ad-card-nav { margin:.35em 0; font-size:.9em; }
+.ad-card .ad-card-nav summary { cursor:pointer; color:var(--text-muted); font-weight:550; }
+.ad-card .ad-card-path { display:flex; align-items:baseline; flex-wrap:wrap; gap:.15em .5em; margin-block:.35em; }
+.ad-card .markdown-preview-sizer:has(.ad-card-path .ad-code) .ad-parent-repeat { display:none; }
+.ad-card .ad-card-nav a.internal-link { text-decoration:none; }
+.ad-card .ad-card-nav a.internal-link:hover { text-decoration:underline; }
+.ad-card .ad-card-nav details { margin-top:.35em; }
+.ad-card .ad-card-nav details[open] summary { margin-bottom:.4em; color:var(--text-normal); }
+.ad-card .ad-card-nav details[open] { max-height:19em; overflow:auto; }
+/* Shared project and coordinator directory in reading view. */
+.ad-project-hub .markdown-preview-sizer:has(.ad-live-directory:not(:empty)) .ad-directory-source,
+.ad-project-hub .el-h2.is-collapsed .ad-live-directory,
+.ad-project-hub h2.is-collapsed + .ad-live-directory { display:none !important; }
+.ad-project-hub .ad-live-directory { margin-block:.55em 1em; font-weight:400; font-size:var(--font-text-size); min-width:0; overflow-x:clip; container-type:inline-size; }
+.ad-project-hub .ad-live-directory .ad-directory-line {
+  display:grid; font:400 .94em var(--font-monospace);
+  --ad-code-space:calc(var(--ad-dir-columns, 12) * .82ch + 2px);
+  grid-template-columns:.85em 6em min(var(--ad-code-space), 33cqi) minmax(0,1fr);
+  column-gap:.3em; row-gap:0;
+  align-items:center; padding:.25em 0; border-radius:4px;
+  min-width:0; line-height:1.35;
+}
+.ad-project-hub .ad-live-directory .ad-directory-line > * { min-width:0; }
+.ad-project-hub .ad-live-directory .ad-directory-line:hover { background:var(--background-modifier-hover); }
+.ad-project-hub .ad-live-directory .ad-directory-arrow { grid-column:1; display:flex; align-items:center; justify-content:flex-start; font-size:.9em; color:var(--text-muted); }
+.ad-project-hub .ad-live-directory .ad-directory-line > .ad-directory-label {
+  grid-column:2; justify-self:stretch; text-align:start; justify-content:flex-start;
+  font-family:var(--font-text); color:var(--ad-state-ink,var(--text-muted));
+  margin:0; padding:0; white-space:nowrap; font-size:.86em; overflow:hidden; text-overflow:ellipsis;
+}
+.ad-project-hub .ad-live-directory .ad-code { grid-column:3; display:flex; max-width:100%;
+  overflow:hidden; white-space:nowrap; font-size:.82em; letter-spacing:normal; justify-self:start; }
+.ad-live-directory .ad-code-prefix { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.ad-live-directory .ad-code-tail { flex:none; }
+.ad-project-hub .ad-live-directory .ad-directory-line > a.internal-link {
+  grid-column:4; margin-inline-start:.42em; font-family:var(--font-text); display:block; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+  text-decoration:none; color:var(--text-normal); overflow-wrap:normal;
+}
+.ad-project-hub .ad-live-directory .ad-directory-line > a.internal-link:hover { text-decoration:underline; }
+.ad-project-hub .ad-live-directory .ad-directory-line.is-nested { padding-block:.15em; }
+.ad-project-hub .ad-live-directory .ad-directory-children {
+  margin-inline-start:8px; padding-inline-start:15px;
+  border-inline-start:1px solid var(--background-modifier-border); min-width:0;
+}
+.ad-project-hub .ad-live-directory .ad-directory-children[hidden] { display:none; }
+.ad-project-hub .ad-live-directory .ad-directory-line:is([data-group="history"],[data-group="archived"],[data-group="cancelled"]) > a.internal-link { color:var(--text-muted); }
+.ad-project-hub .ad-live-directory .ad-directory-toggle {
+  appearance:none; border:0; background:transparent; padding:0; margin:0; min-height:0; box-shadow:none;
+  display:inline-flex; align-items:center; justify-content:flex-start; width:1em; height:1em;
+  font:inherit; color:var(--text-muted); line-height:1; cursor:pointer;
+}
+.ad-project-hub .ad-live-directory .ad-directory-toggle:focus-visible {
+  outline:1px solid var(--background-modifier-border-focus,var(--text-accent)); outline-offset:1px; border-radius:2px;
+}
+.ad-live-directory [data-coordinator] > a.internal-link { font-weight:600; }
+.ad-project-hub .ad-live-directory [data-coordinator] .ad-directory-arrow { color:var(--ad-ink-collab); }
+.ad-live-directory [data-coordinator] .ad-directory-arrow:empty::before {
+  content:""; width:.38em; height:.38em; background:currentColor; opacity:.65; border-radius:50%;
+}
+.ad-live-directory .ad-directory-line:has([aria-expanded="true"]), .ad-live-directory .ad-directory-children {
+  background:color-mix(in srgb, var(--ad-ink-collab) 4%, transparent);
+}
+.ad-project-hub .ad-live-directory [data-group="attention"] > .ad-directory-label {
+  justify-self:start; max-width:100%; border-radius:.38em; padding:.06em .24em; box-sizing:border-box;
+  background:color-mix(in srgb, currentColor 10%, transparent);
+}
+.ad-project-hub .ad-live-directory .ad-directory-arrow > .ad-directory-toggle { color:inherit; }
+.ad-project-hub .ad-live-directory details { margin-block:.25em; }
+.ad-project-hub .ad-live-directory summary { padding:.3em .2em; cursor:pointer; font-size:.9em; color:var(--text-muted); font-weight:550; }
+@container (max-width: 510px) {
+  .ad-project-hub .ad-live-directory .ad-directory-line {
+    column-gap:.25em;
+    grid-template-columns:.85em 5em min(var(--ad-code-space), 29cqi) minmax(0,1fr);
+  }
+  .ad-project-hub .ad-live-directory .ad-directory-children { padding-inline-start:6px; margin-inline-start:4px; }
+  .ad-project-hub .ad-live-directory .ad-directory-line > .ad-directory-label { font-size:.81em; }
+}

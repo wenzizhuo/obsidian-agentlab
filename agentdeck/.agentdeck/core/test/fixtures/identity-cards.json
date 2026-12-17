@@ -1,0 +1,13 @@
+{
+  "body": "---\ncode: ad-demo.7\ntask_id: rec-7\nstatus: in_progress\nproject: Demo\nparent: \"[[ad-demo.1_Group|Group]]\"\naliases: [ad-demo.4, ad-demo.5]\nlegacy_paths:\n  - Projects/Demo/Old.md\n---\nSaved text\n",
+  "refs": [
+    "rec-7",
+    "ad-demo.7",
+    "ad-demo.4",
+    "ad-demo.5",
+    "[[ad-demo.7|seven]]",
+    "Projects/Demo/Old.md",
+    "Projects/Demo/ad-demo.7_Item.md",
+    "ad-demo.7_Item"
+  ]
+}

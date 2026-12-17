@@ -1,40 +1,30 @@
+import { lifecycle, cardKind, isCoordinatorCardKind, type CardKind } from "./status-contract.js";
 import format from "./card-code-format.json" with { type: "json" };
-import { cardFolders } from "./i18n.js";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, join, relative, resolve } from "node:path";
+import { cardFolders, deckLabels } from "./i18n.js";
+import { closeSync, existsSync, openSync, readSync, readdirSync, readFileSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
 export const CARD_POLICY_PATH = join(".agentdeck/state", "card-policy.json");
 export const CARD_POLICY_EXAMPLE_PATH = join(".agentdeck/state", "card-policy.example.json");
 
-export type ProjectNumberingMode = "hierarchical" | "sequential" | "hash";
-
 export interface CardNumbering {
   prefix: string;
   acceptedPrefixes: string[];
-  defaultProjectMode: ProjectNumberingMode;
-  projectModes: Record<string, ProjectNumberingMode>;
-  inboxStyle: "hash" | "sequential";
   allowInitZero: boolean;
 }
 
 const prefixPattern = new RegExp("^" + format.prefixPattern + "$", "i");
 const validPrefix = (value: unknown): value is string => typeof value === "string" && prefixPattern.test(value);
-const isProjectMode = (value: unknown): value is ProjectNumberingMode =>
-  value === "hierarchical" || value === "sequential" || value === "hash";
 
 function mergeNumbering(input: unknown): CardNumbering {
   const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  // Legacy defaultProjectMode / projectModes / inboxStyle fields are ignored.
   return {
     prefix: validPrefix(raw.prefix) ? raw.prefix.toLowerCase() : format.defaults.prefix,
     acceptedPrefixes: Array.isArray(raw.acceptedPrefixes)
       ? raw.acceptedPrefixes.filter(validPrefix).map(prefix => prefix.toLowerCase())
       : [...format.defaults.acceptedPrefixes],
-    defaultProjectMode: isProjectMode(raw.defaultProjectMode) ? raw.defaultProjectMode : "hierarchical",
-    projectModes: Object.fromEntries(Object.entries(raw.projectModes ?? {}).filter(
-      (entry): entry is [string, ProjectNumberingMode] => isProjectMode(entry[1]),
-    )),
-    inboxStyle: raw.inboxStyle === "sequential" ? "sequential" : "hash",
     allowInitZero: typeof raw.allowInitZero === "boolean" ? raw.allowInitZero : format.defaults.allowInitZero,
   };
 }
@@ -98,11 +88,16 @@ export const DEFAULT_CARD_POLICY: CardPolicy = {
 export interface VaultCardSummary {
   code: string;
   taskId?: string;
+  adType: CardKind;
+  parent?: string;
+  project?: string;
   title: string;
   status: string;
+  reviewStatus?: string;
   workspace?: string;
   updatedAt?: string;
   aliases: string[];
+  legacyPaths: string[];
   relativePath: string;
   source: "python" | "agentdeck";
 }
@@ -247,7 +242,9 @@ function parseCardFrontmatter(content: string): Record<string, unknown> {
         try {
           result[currentKey] = JSON.parse(rawVal);
         } catch {
-          result[currentKey] = rawVal.replace(/^["']|["']$/g, "");
+          const unquote = (value: string) => value.trim().replace(/^["']|["']$/g, "");
+          result[currentKey] = rawVal.startsWith("[") && rawVal.endsWith("]")
+            ? rawVal.slice(1,-1).split(",").map(unquote).filter(Boolean) : unquote(rawVal);
         }
       } else if (rawVal.startsWith("'") && rawVal.endsWith("'") && rawVal.length >= 2) {
         result[currentKey] = rawVal.slice(1, -1).replaceAll("''", "'");
@@ -283,10 +280,18 @@ export function listVaultCards(vaultRoot: string, stateDir?: string): VaultCardS
     walkMarkdownCards(join(vaultRoot, folder), files);
   }
   const cards: VaultCardSummary[] = [];
+  const buffer = Buffer.allocUnsafe(4096);
   for (const file of files) {
     let head = "";
     try {
-      head = readFileSync(file, "utf8").slice(0, 16_384);
+      const fd = openSync(file, "r");
+      try {
+        const n = readSync(fd, buffer, 0, buffer.length, null);
+        head = buffer.toString("utf8", 0, n);
+        if (!/\r?\n---\r?\n/.test(head)) {
+          head = Buffer.concat([buffer.subarray(0,n), readFileSync(fd)]).toString("utf8");
+        }
+      } finally { closeSync(fd); }
     } catch {
       continue;
     }
@@ -294,7 +299,14 @@ export function listVaultCards(vaultRoot: string, stateDir?: string): VaultCardS
     const rawCode = typeof fm.code === "string" && fm.code.trim()
       ? fm.code.trim()
       : codeFromCardPath(file, codePattern) ?? "";
-    if (!rawCode && typeof fm.task_id !== "string") continue;
+    const adType = cardKind(fm.ad_type);
+    if (adType === "task" && !rawCode && typeof fm.task_id !== "string") continue;
+    const relativePath = normalizeRel(relative(vaultRoot, file));
+    const project = typeof fm.project === "string" && fm.project.trim()
+      ? fm.project.trim()
+      : Object.values(deckLabels).some(labels => relativePath.startsWith(labels.projects + "/"))
+        ? relativePath.split("/")[1]
+        : undefined;
     const aliases = Array.isArray(fm.aliases)
       ? fm.aliases.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
       : typeof fm.aliases === "string" && fm.aliases.trim()
@@ -302,13 +314,20 @@ export function listVaultCards(vaultRoot: string, stateDir?: string): VaultCardS
         : [];
     cards.push({
       code: rawCode.toLowerCase(),
+      parent: typeof fm.parent === 'string' ? fm.parent : undefined,
+      adType,
+      project,
       taskId: typeof fm.task_id === "string" && fm.task_id.trim() ? fm.task_id.trim() : undefined,
       title: typeof fm.title === "string" && fm.title.trim() ? fm.title.trim() : basename(file, ".md"),
       status: typeof fm.status === "string" && fm.status.trim() ? fm.status.trim().toLowerCase() : "open",
+      reviewStatus: typeof fm.review_status === "string" ? fm.review_status : undefined,
       workspace: typeof fm.workspace === "string" && fm.workspace.trim() ? fm.workspace.trim() : undefined,
       updatedAt: typeof fm.updated_at === "string" && fm.updated_at.trim() ? fm.updated_at.trim() : undefined,
       aliases: aliases.map((a) => a.toLowerCase()),
-      relativePath: normalizeRel(relative(vaultRoot, file)),
+      legacyPaths: [fm.legacy_path, fm.legacy_paths, fm.initial_card]
+        .flat()
+        .filter((value): value is string => typeof value === "string" && Boolean(value.trim())),
+      relativePath,
       source: fm.source === "agentdeck" ? "agentdeck" : "python",
     });
   }
@@ -316,22 +335,38 @@ export function listVaultCards(vaultRoot: string, stateDir?: string): VaultCardS
 }
 
 export function findVaultCard(vaultRoot: string, reference: string, stateDir?: string): VaultCardSummary | undefined {
-  const needle = reference.trim();
-  if (!needle) return undefined;
-  const lower = needle.toLowerCase();
-  const normalizedPath = normalizeRel(needle);
-  const cards = listVaultCards(vaultRoot);
-  return cards.find(
-    (card) =>
-      (card.code && card.code === lower) ||
-      (card.taskId && card.taskId.toLowerCase() === lower) ||
-      card.aliases.includes(lower) ||
-      card.relativePath.toLowerCase() === normalizedPath.toLowerCase() ||
-      basename(card.relativePath).toLowerCase() === basename(normalizedPath).toLowerCase(),
-  );
+  return matchVaultCard(listVaultCards(vaultRoot, stateDir), reference, vaultRoot);
 }
 
-function sameWorkspace(left: string | undefined, right: string | undefined): boolean {
+export function matchVaultCard(cards: VaultCardSummary[], reference: string, vaultRoot?: string): VaultCardSummary | undefined {
+  const needle = reference.trim().replace(/^\[\[|\]\]$/g, "").split("|", 1)[0]!;
+  if (!needle) return undefined;
+  const lower = needle.toLowerCase();
+  const normalizedPath = normalizeRel(vaultRoot && isAbsolute(needle) ? relative(vaultRoot, needle) : needle)
+    .replace(/\.md$/i, "").toLowerCase();
+  const matches = cards.filter(card =>
+    card.code === lower || card.taskId?.toLowerCase() === lower || card.aliases.includes(lower) ||
+    [card.relativePath, ...card.legacyPaths].some(value => {
+      const path = normalizeRel(value).replace(/\.md$/i, "").toLowerCase();
+      return path === normalizedPath || (!normalizedPath.includes("/") && basename(path) === normalizedPath);
+    }),
+  );
+  if (matches.length > 1) throw new Error("Ambiguous task reference: " + reference);
+  return matches[0];
+}
+
+export function coordinatorExecutionError(reference: string, operation: string): string {
+  return "Coordinator card \"" + reference + "\" cannot " + operation + ". Use an execution task card.";
+}
+
+export function assertExecutionCard(vault: string | undefined, reference: string, operation: string, stateDir?: string): void {
+  const card = vault ? findVaultCard(vault, reference, stateDir) : undefined;
+  if (card && isCoordinatorCardKind(card.adType)) {
+    throw new Error(coordinatorExecutionError(card.code || card.relativePath, operation));
+  }
+}
+
+export function sameWorkspace(left: string | undefined, right: string | undefined): boolean {
   if (!left || !right) return true;
   const a = resolve(left).replaceAll("\\", "/").replace(/\/+$/, "");
   const b = resolve(right).replaceAll("\\", "/").replace(/\/+$/, "");
@@ -354,6 +389,28 @@ export interface SuggestedCard {
   updatedAt: string;
 }
 
+export function latestReviews(db: DatabaseSync) {
+  const latestReviewByTask = new Map<string, string>();
+  try {
+    const reviewRows = db
+      .prepare(`
+        SELECT r.task_id, r.status
+        FROM task_reviews r
+        JOIN (
+          SELECT task_id, MAX(delivery_round) AS max_round
+          FROM task_reviews
+          GROUP BY task_id
+        ) latest ON latest.task_id = r.task_id AND latest.max_round = r.delivery_round
+      `)
+      .all() as Array<{ task_id: string; status: string }>;
+    for (const row of reviewRows) latestReviewByTask.set(row.task_id, row.status);
+  } catch {
+    // Best-effort review lookup.
+  }
+
+  return latestReviewByTask;
+}
+
 export function listSuggestedCards(
   database: DatabaseSync,
   projectRoot: string,
@@ -365,6 +422,7 @@ export function listSuggestedCards(
   const cutoffMs = Date.now() - recentWindowHours * 3600 * 1000;
   const targetWorkspace = sourceRoot ?? projectRoot;
   const suggestions = new Map<string, SuggestedCard>();
+  const reviews = latestReviews(database);
 
   try {
     const rows = database
@@ -385,7 +443,9 @@ export function listSuggestedCards(
       }>;
     for (const row of rows) {
       if (sameWorkspaceOnly && row.source_root && !sameWorkspace(row.source_root, targetWorkspace)) continue;
-      const active = ["queued", "running", "paused", "needs_reassignment"].includes(row.status);
+      const state = lifecycle({ status: row.status, reviewStatus: reviews.get(row.id) });
+      if (state.group === "deferred") continue;
+      const active = state.current;
       const updatedMs = parseTimestampMs(row.updated_at);
       if (!active && updatedMs < cutoffMs) continue;
       suggestions.set(row.id, {
@@ -403,15 +463,24 @@ export function listSuggestedCards(
 
   if (vaultRoot && existsSync(vaultRoot)) {
     for (const card of listVaultCards(vaultRoot)) {
-      if (card.status === "cancelled") continue;
+      const state = lifecycle({ ...card, reviewStatus: card.reviewStatus ?? reviews.get(card.taskId ?? "") });
+      if (card.adType !== "task" || card.status === "cancelled" || state.group === "deferred") {
+        if (card.taskId) suggestions.delete(card.taskId);
+        continue;
+      }
       if (sameWorkspaceOnly && card.workspace && !sameWorkspace(card.workspace, targetWorkspace)) continue;
-      const active = !["closed", "cancelled"].includes(card.status);
+      const active = state.current;
       const updatedMs = parseTimestampMs(card.updatedAt);
-      if (!active && updatedMs < cutoffMs) continue;
+      if (!active && updatedMs < cutoffMs) {
+        if (card.taskId) suggestions.delete(card.taskId);
+        continue;
+      }
       const ref = card.code || card.taskId || card.relativePath;
       if (card.taskId && suggestions.has(card.taskId)) {
         const existing = suggestions.get(card.taskId)!;
         if (card.code) existing.ref = card.code;
+        existing.active = active;
+        existing.status = card.status;
         continue;
       }
       suggestions.set(ref, {

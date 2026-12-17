@@ -92,6 +92,15 @@ export function listRegisteredWorkspaces(options: {
 } = {}): RegisteredWorkspace[] {
   const routing = loadProjectRouting(options.projectRoutingPath, options.projectRoot);
   const byRealPath = new Map<string, RegisteredWorkspace>();
+  const explicitRootNames = new Set<string>();
+  const explicitPaths = new Set<string>();
+
+  for (const [name, dir] of Object.entries(routing.roots ?? {})) {
+    explicitRootNames.add(name.toLowerCase());
+    if (!dir) continue;
+    const real = safeRealpath(dir);
+    if (real) explicitPaths.add(normalizeForCompare(real));
+  }
 
   const register = (name: string, dir: string, extraAliases: string[] = []): void => {
     const real = safeRealpath(dir);
@@ -122,7 +131,9 @@ export function listRegisteredWorkspaces(options: {
   const aliasesFor = (projectName: string): string[] => {
     const out: string[] = [];
     for (const [alias, target] of Object.entries(routing.aliases ?? {})) {
-      if (target.toLowerCase() === projectName.toLowerCase()) out.push(alias);
+      if (target.toLowerCase() !== projectName.toLowerCase()) continue;
+      if (explicitRootNames.has(alias.toLowerCase())) continue;
+      out.push(alias);
     }
     const code = routing.codes?.[projectName];
     if (code) out.push(code);
@@ -139,8 +150,11 @@ export function listRegisteredWorkspaces(options: {
       try {
         for (const entry of readdirSync(parentReal, { withFileTypes: true })) {
           if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith(".")) continue;
+          const childPath = join(parentReal, entry.name);
+          const childReal = safeRealpath(childPath);
+          if (childReal && explicitPaths.has(normalizeForCompare(childReal))) continue;
           const mappedName = routing.aliases?.[entry.name] ?? entry.name;
-          register(mappedName, join(parentReal, entry.name), [
+          register(mappedName, childPath, [
             ...(mappedName !== entry.name ? [entry.name] : []),
             ...aliasesFor(mappedName),
           ]);

@@ -5,9 +5,10 @@ import { basename, dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { getAgentDeckPaths, openDatabase } from "./database.js";
+import { freshExecutionTaskIds, readExecutionConfig } from "./execution.js";
 import { syncProjectHubs, writeGraphPresetBundle } from "./graph.js";
 import { taskVault } from "./task-codes.js";
-import { canonicalCardStatus, isCardActive } from "./status-contract.js";
+import { cardKind, lifecycle, type CardKind } from "./status-contract.js";
 
 export const WORKBENCH_FILENAME = deckLabels.zh.dashboard;
 export const STATS_START = "<!-- ad:dashboard-stats -->";
@@ -59,14 +60,21 @@ function migrateStockWorkbench(markdown: string, labels: DeckLabels): string {
 
 export interface WorkbenchCardSummary {
   code?: string;
+  adType?: CardKind;
+  parent?: string;
+  aliases?: string[];
+  legacyPaths?: string[];
   taskId?: string;
   title: string;
   project?: string;
   status: string;
   reviewStatus?: string;
+  needsDecision?: boolean;
   handoffPending: boolean;
   hasPendingCommands: boolean;
   stagedCommandsCount: number;
+  /** Fresh recorded execution evidence; workflow status alone never sets it. */
+  executionActive?: boolean;
   updatedAt?: string;
   updatedMs: number;
   relativePath: string;
@@ -102,23 +110,34 @@ function parseTimestampMs(raw?: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function extractFrontmatter(markdown: string): Record<string, unknown> {
-  const normalized = markdown.replaceAll("\r\n", "\n");
+// Retain only the previous scan's parsed headers, never the card body. Compare the
+// actual text so same-size edits and restored mtimes do not hide manual changes.
+type Headers = Map<string, Record<string, unknown>>;
+let previousHeaders: Headers = new Map();
+
+function extractFrontmatter(markdown: string, next?: Headers): Record<string, unknown> {
+  const normalized = markdown.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
   if (!normalized.startsWith("---\n")) return {};
   const endIdx = normalized.indexOf("\n---\n", 4);
   if (endIdx < 0) return {};
   try {
-    const parsed = parseYaml(normalized.slice(4, endIdx));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
+    const header = Buffer.from(normalized.slice(4, endIdx)).toString("utf8");
+    const parsed = (next && previousHeaders.get(header)) ?? parseYaml(header);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const fields = parsed as Record<string, unknown>;
+    if (next && header.length <= 16384) {
+      // V8 can retain the entire backing string through substring keys and YAML scalars.
+      next.set(header, fields);
+    }
+    return fields;
   } catch {
     return {};
   }
 }
 
-export function scanWorkbenchCards(obsidianDir: string): WorkbenchCardSummary[] {
+export function scanWorkbenchCards(obsidianDir: string, includeCoordinators = false): WorkbenchCardSummary[] {
   const cards: WorkbenchCardSummary[] = [];
+  const headers: Headers = new Map();
   const collectFile = (fullPath: string, projectFromDir?: string): void => {
     const relPath = normalizeSlashes(relative(obsidianDir, fullPath));
     let raw = "";
@@ -127,14 +146,15 @@ export function scanWorkbenchCards(obsidianDir: string): WorkbenchCardSummary[] 
     } catch {
       return;
     }
-    const fm = extractFrontmatter(raw);
+    const fm = extractFrontmatter(raw, headers);
+    const adType = cardKind(fm.ad_type);
     const status = typeof fm.status === "string" ? fm.status.trim() : "";
-    if (!status) return;
+    if (adType === "task" ? !status : !includeCoordinators) return;
     const cssclasses = Array.isArray(fm.cssclasses) ? fm.cssclasses.map(String) : [];
     if (cssclasses.includes("ad-transcript")) return;
     const isSummary = Object.values(deckLabels).some(({ summary }) => relPath.endsWith("/" + summary));
     const taskId = typeof fm.task_id === "string" && fm.task_id.trim() ? fm.task_id.trim() : undefined;
-    if (!isSummary && !taskId) return;
+    if (adType === "task" && !isSummary && !taskId) return;
 
     const code = typeof fm.code === "string" && fm.code.trim() ? fm.code.trim() : undefined;
     const title = typeof fm.title === "string" && fm.title.trim()
@@ -156,13 +176,19 @@ export function scanWorkbenchCards(obsidianDir: string): WorkbenchCardSummary[] 
       ? fm.staged_commands_count
       : 0;
 
+    const strings = (value: unknown): string[] => [value].flat().filter((item): item is string => typeof item === "string" && Boolean(item.trim()));
     cards.push({
       code,
       taskId,
+      adType,
+      parent: typeof fm.parent === "string" ? fm.parent : undefined,
+      aliases: strings(fm.aliases),
+      legacyPaths: [fm.legacy_path, fm.legacy_paths, fm.initial_card].flatMap(strings),
       title,
       project,
       status,
       reviewStatus: typeof fm.review_status === "string" ? fm.review_status.trim() : undefined,
+      needsDecision: fm.needs_decision === true,
       handoffPending: fm.handoff_pending === true,
       hasPendingCommands: fm.has_pending_commands === true,
       stagedCommandsCount: stagedCount,
@@ -179,6 +205,11 @@ export function scanWorkbenchCards(obsidianDir: string): WorkbenchCardSummary[] 
         for (const entry of readdirSync(otherDir, { withFileTypes: true })) {
           if (entry.isFile() && entry.name.endsWith(".md")) {
             collectFile(join(otherDir, entry.name));
+          } else if (entry.isDirectory()) {
+            for (const { summary } of Object.values(deckLabels)) {
+              const path = join(otherDir, entry.name, summary);
+              if (existsSync(path)) collectFile(path);
+            }
           }
         }
       } catch {
@@ -213,29 +244,12 @@ export function scanWorkbenchCards(obsidianDir: string): WorkbenchCardSummary[] 
     }
   }
 
+  previousHeaders = headers;
   return cards;
 }
 
-function isAlertCard(card: WorkbenchCardSummary): boolean {
-  return (
-    ["blocked", "failed", "orphaned", "needs_reassignment"].includes(card.status) ||
-    card.reviewStatus === "failed"
-  );
-}
-
-function isNeedsHumanCard(card: WorkbenchCardSummary): boolean {
-  if (card.status === "closed" || card.status === "cancelled") return false;
-  return (
-    isAlertCard(card) ||
-    card.stagedCommandsCount > 0 ||
-    card.hasPendingCommands ||
-    card.handoffPending ||
-    (card.status === "completed" && card.reviewStatus === "pending")
-  );
-}
-
 function isActiveCard(card: WorkbenchCardSummary): boolean {
-  return isCardActive(card.status);
+  return Boolean(card.executionActive) && lifecycle(card).current;
 }
 
 function replaceBlock(markdown: string, startTag: string, endTag: string, innerContent: string): string {
@@ -256,12 +270,12 @@ function renderDashboardStatsBlock(
 ): string {
   const nowMs = Date.now();
   const sevenDaysAgo = nowMs - 7 * 24 * 3600 * 1000;
-  const activeCount = cards.filter((card) => canonicalCardStatus(card.status) === "in_progress").length;
-  const needsHumanCount = cards.filter(isNeedsHumanCard).length;
-  const asyncCount = cards.filter((c) => c.status === "async").length;
-  const deferredCount = cards.filter((c) => c.status === "deferred" || c.status === "paused").length;
+  const activeCount = cards.filter((card) => card.executionActive && lifecycle(card).group !== "history").length;
+  const needsHumanCount = cards.filter(c => lifecycle(c).group === "attention").length;
+  const asyncCount = cards.filter((c) => lifecycle(c).group === "async").length;
+  const deferredCount = cards.filter((c) => lifecycle(c).group === "deferred").length;
   const delivered7dCount = cards.filter(
-    (c) => (c.status === "closed" || c.status === "completed") && c.updatedMs >= sevenDaysAgo,
+    (c) => lifecycle(c).delivered && c.updatedMs >= sevenDaysAgo && c.updatedMs <= nowMs,
   ).length;
 
   const workflow = join(projectRoot, ".agentdeck", "AGENTDECK-WORKFLOW.md");
@@ -320,7 +334,7 @@ function renderLegacyProjectList(
 
   const cardHtmlList = sortedProjects.map(([projectName, projCards]) => {
     const active = projCards.filter(isActiveCard).length;
-    const human = projCards.filter(isNeedsHumanCard).length;
+    const human = projCards.filter(c => lifecycle(c).group === "attention").length;
     const latest = [...projCards].sort((a, b) => b.updatedMs - a.updatedMs)[0];
     const latestTarget = latest ? escapeHtml(latest.relativePath.replace(/\.md$/i, "")) : "";
     const latestLabel = latest
@@ -350,47 +364,29 @@ function recordSelfWrite(filePath: string, content: string): void {
   recentSelfWrites.set(filePath, { hash: contentSha256(content), at: Date.now() });
 }
 
-function mergeInitializedProjectHubs(obsidianDir: string, hubTargets: Map<string, string>): void {
-  for (const { projects } of Object.values(deckLabels)) {
-    const projectsDir = join(obsidianDir, projects);
-    if (!existsSync(projectsDir)) continue;
-    try {
-      for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-        const hubPath = join(projectsDir, entry.name, `${entry.name}.md`);
-        if (!existsSync(hubPath)) continue;
-        const fm = extractFrontmatter(readFileSync(hubPath, "utf8"));
-        if (fm.ad_type !== "project_hub") continue;
-        const projectName = typeof fm.project === "string" && fm.project.trim() ? fm.project.trim() : entry.name;
-        if (!hubTargets.has(projectName)) {
-          hubTargets.set(projectName, normalizeSlashes(relative(obsidianDir, hubPath)).replace(/\.md$/i, ""));
-        }
-      }
-    } catch {
-      // Ignore unreadable directories.
-    }
-  }
-}
-
 export function refreshWorkbench(
   projectRoot: string,
   obsidianDir: string,
   stateDir?: string,
   lang?: DeckLang,
+  onlyHubProjects?: ReadonlySet<string>,
+  migrateLegacyHubs = false,
 ): { updated: boolean; hubsUpdated?: number; missingDashboard?: string } {
   const labels = deckLabels[resolveDeckLang({ lang, projectRoot, stateDir, vaultRoot: obsidianDir })];
   const workbenchPath = join(obsidianDir, labels.dashboard);
-  if (!existsSync(workbenchPath)) {
-    return { updated: false, missingDashboard: workbenchPath };
-  }
-
-  const cards = scanWorkbenchCards(obsidianDir);
-  const hubs = syncProjectHubs(obsidianDir, cards, labels, recordSelfWrite);
-  mergeInitializedProjectHubs(obsidianDir, hubs.hubTargets);
+  const allCards = scanWorkbenchCards(obsidianDir, true);
+  const cards = allCards.filter(card => card.adType === "task");
+  const inactiveIds = new Set(allCards.filter(card => card.adType !== "task" ||
+    ["completed", "closed", "cancelled", "archived"].includes(card.status)).map(card => card.taskId));
+  const hubs = syncProjectHubs(obsidianDir, allCards, labels, recordSelfWrite,
+    onlyHubProjects, existsSync(workbenchPath), migrateLegacyHubs);
   if (existsSync(join(obsidianDir, ".agentdeck"))) {
     writeGraphPresetBundle(obsidianDir, stateDir);
   }
 
+  if (!existsSync(workbenchPath)) {
+    return { updated: hubs.updatedCount > 0, hubsUpdated: hubs.updatedCount, missingDashboard: workbenchPath };
+  }
   const original = readFileSync(workbenchPath, "utf8");
   let next = migrateStockWorkbench(original, labels);
   if (next.includes(WORKBENCH_FENCE)) {
@@ -404,19 +400,20 @@ export function refreshWorkbench(
   }
 
   let stagedTotal = cards
-    .filter((c) => c.status !== "closed" && c.status !== "cancelled")
+    .filter((c) => lifecycle(c).current && c.status !== "completed")
     .reduce((acc, c) => acc + c.stagedCommandsCount, 0);
 
   const dbPath = getAgentDeckPaths(projectRoot, stateDir).database;
   if (existsSync(dbPath)) {
     const db = openDatabase(projectRoot, stateDir);
     try {
-      const row = db
-        .prepare("SELECT COUNT(*) AS cnt FROM staged_commands WHERE status = 'staged'")
-        .get() as { cnt: number } | undefined;
-      if (row && typeof row.cnt === "number") {
-        stagedTotal = row.cnt;
+      const liveTasks = freshExecutionTaskIds(db, {config: readExecutionConfig(projectRoot, process.env, stateDir)});
+      for (const card of cards) {
+        card.executionActive = Boolean(card.taskId && liveTasks.has(card.taskId));
       }
+      const rows = db.prepare("SELECT task_id, COUNT(*) AS cnt FROM staged_commands WHERE status = 'staged' AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id=task_id AND t.status IN ('completed','closed','cancelled','archived')) GROUP BY task_id")
+        .all() as { task_id: string; cnt: number }[];
+      stagedTotal = rows.reduce((total, row) => total + (inactiveIds.has(row.task_id) ? 0 : row.cnt), 0);
     } finally {
       db.close();
     }
@@ -470,11 +467,13 @@ export function startWorkbenchWatcher(options: WorkbenchWatcherOptions): Workben
   let timer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let refreshing = false;
+  const projectFolders = new Set(Object.values(deckLabels).map((locale) => locale.projects));
+  const pendingProjects = new Set<string>();
 
-  const triggerNow = (): { updated: boolean } => {
+  const refresh = (onlyHubProjects?: ReadonlySet<string>): { updated: boolean } => {
     refreshing = true;
     try {
-      const res = refreshWorkbench(options.projectRoot, obsidianDir, options.stateDir);
+      const res = refreshWorkbench(options.projectRoot, obsidianDir, options.stateDir, undefined, onlyHubProjects);
       options.onRefresh?.(res);
       return res;
     } catch (error) {
@@ -496,20 +495,31 @@ export function startWorkbenchWatcher(options: WorkbenchWatcherOptions): Workben
     const candidatePath = isWorkbenchFile
       ? workbenchPath
       : (name ? join(watchedDir, name) : "");
+    const [projectFolder, fileName] = name.split("/");
+    let project = projectFolder && fileName && projectFolders.has(basename(watchedDir))
+      ? projectFolder : undefined;
+    // A center note's own content does not supply its direct children.
+    if (fileName === project + ".md") project = undefined;
     if (candidatePath && existsSync(candidatePath)) {
       try {
         const current = readFileSync(candidatePath, "utf8");
-        if (isSelfWrittenWorkbenchContent(candidatePath, current)) {
-          return;
+        if (isSelfWrittenWorkbenchContent(candidatePath, current)) return;
+        if (project) {
+          const fields = extractFrontmatter(current);
+          project = cardKind(fields.ad_type) === "project_hub" ? undefined
+            : typeof fields.project === "string" && fields.project.trim() ? fields.project.trim() : project;
         }
       } catch {
         // Ignore transient read error.
       }
     }
+    if (project) pendingProjects.add(project);
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       timer = null;
-      if (!closed) triggerNow();
+      const projects = new Set(pendingProjects);
+      pendingProjects.clear();
+      if (!closed) refresh(projects);
     }, debounceMs);
   };
 
@@ -546,7 +556,7 @@ export function startWorkbenchWatcher(options: WorkbenchWatcherOptions): Workben
   for (const folder of cardFolders) watchDirSafe(join(obsidianDir, folder), true, false);
 
   return {
-    triggerNow,
+    triggerNow: () => refresh(),
     close: () => {
       if (closed) return;
       closed = true;

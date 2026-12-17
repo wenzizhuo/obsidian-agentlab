@@ -54,7 +54,7 @@ function startWriter(projectRoot: string, name: string): Promise<void> {
   });
 }
 
-test("built-in SQLite has FTS5 and creates the v26 schema", async () => {
+test("built-in SQLite has FTS5 and creates the v29 schema", async () => {
   const projectRoot = await mkdtemp(join(tmpdir(), "agentdeck-db-"));
 
   try {
@@ -69,7 +69,7 @@ test("built-in SQLite has FTS5 and creates the v26 schema", async () => {
       (database.prepare("SELECT version FROM schema_info").get() as {
         version: number;
       }).version,
-      26,
+      29,
     );
     assert.deepEqual(
       database
@@ -155,7 +155,7 @@ test("migrates pre-review databases while preserving tasks and dependent rows", 
         }
         const database = openDatabase(projectRoot);
         try {
-          assert.equal(database.prepare("SELECT version FROM schema_info").get()?.version, 26);
+          assert.equal(database.prepare("SELECT version FROM schema_info").get()?.version, 29);
           assert.deepEqual(database.prepare("SELECT id FROM claim_history").all(), []);
           assert.equal(database.prepare("SELECT parent_id FROM tasks WHERE id = 'child'").get()?.parent_id, "parent");
           assert.equal(database.prepare("SELECT content FROM task_messages").get()?.content, "A retained message");

@@ -4,9 +4,6 @@
     "acceptedPrefixes": [
       "ah"
     ],
-    "defaultProjectMode": "hierarchical",
-    "projectModes": {},
-    "inboxStyle": "hash",
     "allowInitZero": false
   },
   "prefixPattern": "[a-z][a-z0-9]*",

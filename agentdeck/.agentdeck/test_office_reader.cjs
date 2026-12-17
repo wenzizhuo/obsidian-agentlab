@@ -104,6 +104,7 @@ function fixture(t) {
       agent: 'codex',
       round: 1,
       run_id: 'one',
+      pid: process.pid,
       sender: 'Gemini',
       started_at: new Date().toISOString(),
       state,
@@ -112,7 +113,7 @@ function fixture(t) {
     fs.writeFileSync(path.join(raw, r.run_id + '.run.json'), JSON.stringify(r));
     return r;
   }
-  function db() {
+  function db(liveWorker = false) {
     const db = new DatabaseSync(file);
     db.exec(
       'CREATE TABLE tasks(id TEXT PRIMARY KEY, agent TEXT, status TEXT, title TEXT, updated_at TEXT, changed_files_json TEXT, mirror_path TEXT)'
@@ -126,6 +127,7 @@ function fixture(t) {
       '[]',
       null
     );
+    if (liveWorker) db.exec(`ALTER TABLE tasks ADD COLUMN worker_pid INTEGER DEFAULT ${process.pid}`);
     return db;
   }
   return { root, dir, raw, file, sqlDir, summary, run, store, db };
@@ -135,6 +137,42 @@ function writeSelfManagedCard(root, id, agent, status = 'in_progress') {
   fs.writeFileSync(path.join(root, card),
     `---\nsource: python\ntask_id: ${id}\nraw_key: by-id/${id}\nagent: ${agent}\nstatus: ${status}\ntitle: ${id}\n---\n`);
   return card;
+}
+function addExecutionRun(root, taskId, agent, options = {}) {
+  const dir = path.join(root, '.agentdeck/state');
+  fs.mkdirSync(dir, { recursive: true });
+  const db = new DatabaseSync(path.join(dir, 'agentdeck.db'));
+  try {
+    db.exec(`CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY, agent TEXT, status TEXT, title TEXT, updated_at TEXT,
+      changed_files_json TEXT, mirror_path TEXT
+    )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS task_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, agent TEXT NOT NULL,
+      model TEXT, effort TEXT, resumed INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+      usage_json TEXT, started_at TEXT NOT NULL, finished_at TEXT
+    )`);
+    const cols = new Set(db.prepare('PRAGMA table_info(task_runs)').all().map(row => row.name));
+    for (const [name, definition] of [
+      ['execution_kind', 'TEXT'], ['session_id', 'TEXT'], ['last_activity_at', 'TEXT'],
+    ]) {
+      if (!cols.has(name)) db.exec(`ALTER TABLE task_runs ADD COLUMN ${name} ${definition}`);
+    }
+    const now = options.now || new Date().toISOString();
+    const insert = db.prepare(`INSERT INTO task_runs
+      (task_id, agent, model, effort, status, started_at, execution_kind, session_id, last_activity_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const count = Math.max(1, Number(options.count) || 1);
+    for (let i = 0; i < count; i += 1) {
+      insert.run(
+        taskId, agent, options.model || null, options.effort || null,
+        options.status || 'running', now, options.kind || 'interactive',
+        options.sessionId || `session-${taskId}-${i}`, options.lastActivityAt || now,
+      );
+    }
+  } finally {
+    db.close();
+  }
 }
 function directoryState(base) {
   return Object.fromEntries(
@@ -173,7 +211,7 @@ test('SQL 已完成与 Python 正运行同时出现，指导方在工位，数�
   assert.deepEqual(a.coachingTargets, []);
   assert.equal(guide.task, a.task);
 });
-test('仅运行中在工位指导，排队或启动中不占工位，完成待复核时交接，关闭后回休息区', t => {
+test('仅运行中在工位指导，排队或启动中不占工位，完成待复核时解除挂载，关闭后回休息区', t => {
   const f = fixture(t);
   f.summary();
   for (const state of ['queued', 'starting']) {
@@ -197,8 +235,8 @@ test('仅运行中在工位指导，排队或启动中不占工位，完成待�
   assert.deepEqual(guide.tasks, [executor.task]);
   f.run('completed');
   let snapshot = f.store.snapshot();
-  assert.deepEqual([snapshot.actors[1].mode, snapshot.actors[0].mode], ['review', 'review']);
-  assert.deepEqual([snapshot.actors[1].zone, snapshot.actors[0].zone], ['meeting', 'meeting']);
+  assert.deepEqual([snapshot.actors[1].mode, snapshot.actors[0].mode], ['idle', 'idle']);
+  assert.deepEqual([snapshot.actors[1].zone, snapshot.actors[0].zone], ['lounge', 'lounge']);
   assert.equal(snapshot.actors[0].task, snapshot.actors[1].task);
   assert.deepEqual(snapshot.actors[0].coachingTargets, []);
   f.summary('closed');
@@ -221,15 +259,15 @@ test('明确会商和运行中请求协助优先于指导，自派任务保持�
   assert.deepEqual([actors[1].zone, actors[1].label], ['work', '工作中']);
   assert.equal(actors[0].zone, 'lounge');
 });
-test('只读完成待审与派发者交接，通过或关闭后休息，旧轮次不重复占位', (t) => {
+test('只读完成待审解除双方挂载，通过或关闭后休息，旧轮次不重复占位', (t) => {
   const f = fixture(t);
   f.summary();
   f.run('failed');
   f.run('completed', { run_id: 'two', round: 2, permission: 'read-only' });
   const actor = () => f.store.snapshot().actors.find((a) => a.agent === 'codex');
   const gemini = () => f.store.snapshot().actors.find(a => a.agent === 'gemini');
-  assert.equal(actor().mode, 'review');
-  assert.equal(actor().zone, 'meeting');
+  assert.equal(actor().mode, 'idle');
+  assert.equal(actor().zone, 'lounge');
   assert.deepEqual(gemini().meeting, actor().meeting);
   f.summary('in_progress', 'passed');
   assert.equal(actor().mode, 'idle');
@@ -261,7 +299,7 @@ test('同一执行端的并行任务汇到同一工位', (t) => {
   fs.mkdirSync(other, { recursive: true });
   fs.writeFileSync(
     path.join(other, 'two.run.json'),
-    JSON.stringify({ agent: 'claude', model: 'DeepSeek-X', state: 'running', run_id: 'two', round: 1 })
+    JSON.stringify({ agent: 'claude', model: 'DeepSeek-X', pid: process.pid, state: 'running', run_id: 'two', round: 1 })
   );
   const actors = f.store.snapshot().actors.filter((a) => a.agent === 'claude');
   assert.equal(actors.length, 1);
@@ -272,7 +310,7 @@ test('同一执行端的并行任务汇到同一工位', (t) => {
   assert.equal(actors[0].zone, 'work');
 });
 test('同一执行端的 Python 与 ShareLane 独立任务分别计数，运行任务先于新排队任务', t => {
-  const f = fixture(t), db = f.db();
+  const f = fixture(t), db = f.db(true);
   try {
     db.exec("UPDATE tasks SET status='running'");
     f.run('running');
@@ -291,14 +329,14 @@ test('同一执行端的 Python 与 ShareLane 独立任务分别计数，运行�
   } finally { db.close(); }
 });
 test('指导方保留两个执行端的指导任务，自身执行也计入并行负荷', t => {
-  const f = fixture(t), db = f.db();
+  const f = fixture(t), db = f.db(true);
   try {
     db.exec("ALTER TABLE tasks ADD COLUMN caller_agent TEXT; UPDATE tasks SET agent='claude', status='running', caller_agent='antigravity'");
     f.run('running');
     const snapshot = () => f.store.snapshot().actors.find(a => a.agent === 'gemini');
     let guide = snapshot();
     assert.deepEqual(guide.workload,
-      { parallel: 2, running: 0, queued: 0, coaching: 2, attention: 0, active: 2 });
+      { parallel: 0, running: 0, queued: 0, coaching: 2, attention: 0, active: 2 });
     assert.deepEqual(new Set(guide.activeTasks.map(task => task.agent)), new Set(['codex', 'claude']));
     assert.deepEqual(guide.coachingTargets, ['codex', 'claude']);
     assert.ok(guide.activeTasks.every(task => task.role === 'coach' && task.status === 'coaching'));
@@ -308,7 +346,7 @@ test('指导方保留两个执行端的指导任务，自身执行也计入并�
     guide = snapshot();
     assert.deepEqual(guide.activeTasks.map(task => task.status), ['running', 'coaching', 'coaching']);
     assert.deepEqual(guide.workload,
-      { parallel: 3, running: 1, queued: 0, coaching: 2, attention: 0, active: 3 });
+      { parallel: 1, running: 1, queued: 0, coaching: 2, attention: 0, active: 3 });
     assert.equal(guide.task.id, 'sl:own');
     assert.deepEqual(guide.coachingTargets, ['codex', 'claude']);
     db.prepare("INSERT INTO tasks(id,agent,status,title,caller_agent,updated_at) VALUES (?,?,?,?,?,?)")
@@ -328,10 +366,9 @@ test('不相关的旧卡待审同时保留，执行与指导结束后才进入�
     for (const [actor, status] of [[actors[1], 'running'], [actors[0], 'coaching']]) {
       assert.equal(actor.zone, 'work');
       assert.equal(actor.meeting, null);
-      assert.equal(actor.workload.parallel, 1);
-      assert.equal(actor.workload.attention, 1);
-      assert.deepEqual(actor.activeTasks.map(task => task.status), [status, 'review']);
-      assert.equal(actor.activeTasks[1].id, 'sl:old');
+      assert.equal(actor.workload.parallel, status === 'running' ? 1 : 0);
+      assert.equal(actor.workload.attention, 0);
+      assert.deepEqual(actor.activeTasks.map(task => task.status), [status]);
       assert.equal(actor.task.id, actor.activeTasks[0].id);
     }
     f.run('running', { collaboration_state: 'active' });
@@ -341,12 +378,12 @@ test('不相关的旧卡待审同时保留，执行与指导结束后才进入�
     ({ actors } = f.store.snapshot());
     assert.equal(actors[1].meeting.kind, 'needs');
     assert.equal(actors[1].workload.running, 1);
-    assert.equal(actors[1].workload.attention, 2);
+    assert.equal(actors[1].workload.attention, 1);
     assert.equal(actors[0].meeting.kind, 'needs');
     f.run('completed');
     ({ actors } = f.store.snapshot());
-    assert.deepEqual([actors[1].meeting.kind, actors[0].meeting.kind], ['review', 'review']);
-    assert.equal(actors[1].task.id, 'sl:old');
+    assert.deepEqual([actors[1].meeting, actors[0].meeting], [null, null]);
+    assert.equal(actors[1].task, null);
   } finally { db.close(); }
 });
 test('同一任务不同执行端的并行清单保留两个运行，互不借用工位', (t) => {
@@ -363,12 +400,17 @@ test('同一任务不同执行端的并行清单保留两个运行，互不借�
   assert.equal(actors[3].workload.parallel, 1);
   assert.match(actors[1].activeTasks[0].log, /one\.jsonl$/);
   assert.match(actors[3].activeTasks[0].log, /peer\.jsonl$/);
-  assert.deepEqual(actors.filter(a => a.zone === 'meeting').map(a => a.name), ['codex','dsh']);
-  assert.equal(actors[0].zone, 'lounge');
+  // Concurrent participation alone is not an explicit collaboration.
+  assert.deepEqual(actors.filter(a => a.zone === 'meeting'), []);
+  assert.equal(actors[1].zone, 'work');
+  assert.equal(actors[3].zone, 'work');
+  // The declared sender relationship still gives coaching, not a joint meeting.
+  assert.equal(actors[0].zone, 'work');
+  assert.equal(actors[0].label, '指导中');
   assert.equal(actors[2].zone, 'lounge');
 });
 test('同项目独立任务仍在工位，显式项目协作及父子任务才入席', (t) => {
-  const f = fixture(t), db = f.db();
+  const f = fixture(t), db = f.db(true);
   db.exec("ALTER TABLE tasks ADD COLUMN project_name TEXT; ALTER TABLE tasks ADD COLUMN parent_id TEXT");
   db.exec("UPDATE tasks SET status='running', project_name='project', mirror_path='其他任务/联合核对.md'");
   db.prepare("INSERT INTO tasks(id,agent,status,title,updated_at,project_name,mirror_path) VALUES (?,?,?,?,?,?,?)")
@@ -387,7 +429,7 @@ test('同项目独立任务仍在工位，显式项目协作及父子任务才�
 });
 test('活动 WAL 读取已发布提交，源库、WAL、SHM 内容及时间戳不变', (t) => {
   const f = fixture(t),
-    db = f.db();
+    db = f.db(true);
   try {
     db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE tasks SET status='running'");
     const before = directoryState(f.sqlDir);
@@ -403,7 +445,7 @@ test('活动 WAL 读取已发布提交，源库、WAL、SHM 内容及时间戳�
 });
 test('写事务未提交时读取上一次提交，写端立即完成提交', (t) => {
   const f = fixture(t),
-    db = f.db();
+    db = f.db(true);
   try {
     db.exec(
       "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE tasks SET status='running'; BEGIN IMMEDIATE; UPDATE tasks SET status='paused'"
@@ -492,7 +534,7 @@ test('Antigravity 按宿主归属席位并从清单、数据库和日志读取�
   fs.writeFileSync(log, `ShareLane run: antigravity\nModel: ${opus}\nStarted: ${stamp}\n\n` +
     `ShareLane run: antigravity\nModel: agent default\nStarted: ${stamp}\n\n[stdout] ` +
     JSON.stringify({ conversation_id:'x', status:'SUCCESS', model_id:neon }) + '\n');
-  const db = f.db();
+  const db = f.db(true);
   try {
     db.exec('ALTER TABLE tasks ADD COLUMN model_override TEXT; ALTER TABLE tasks ADD COLUMN observed_model TEXT');
     const insert = db.prepare('INSERT INTO tasks(id,agent,status,title,updated_at,model_override) VALUES(?,?,?,?,?,?)');
@@ -563,7 +605,7 @@ test('清单原子替换能触发刷新，关闭后释放所有目录监听', as
   const update = new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(Error('未收到清单变更')), 1900);
     f.store.start((s) => {
-      if (s.actors[1].mode === 'review') {
+      if (s.actors[1].mode === 'idle' && s.tasks.some(t => t.state === 'completed')) {
         clearTimeout(timeout);
         resolve();
       }
@@ -637,13 +679,24 @@ test('独立写线程持有 WAL 写锁并连续提交，聚合器并行读取', 
   assert.equal(readTaskRows(f.file).rows[0].title, '32');
   t.diagnostic('独立写端提交 32 次，期间读取 ' + reads + ' 次，观察到 ' + observed.size + ' 个提交版本');
 });
-test('自建进行中任务出现在对应工位，派单仍优先且独立计算并行数', t => {
+test('自建任务只有真实执行记录才占工位，交互与派单独立计算并行数', t => {
   const f = fixture(t);
   const hosts = {codex: 'codex', claude: 'claude', dsh: 'dsh', gemini: 'antigravity'};
   const cards = Object.fromEntries(Object.entries(hosts).map(([role, host]) =>
     [role, writeSelfManagedCard(f.root, `self-${role}`, host)]));
-  const snapshot = f.store.snapshot();
+  // in_progress alone is not activity: no actor is busy yet.
+  let snapshot = f.store.snapshot();
   assert.equal(snapshot.tasks.length, 4);
+  for (const actor of snapshot.actors) {
+    assert.notEqual(actor.zone, 'work');
+    assert.equal(actor.mode, 'idle');
+    if (actor.task) {
+      assert.equal(actor.task.executionActive, false);
+      assert.equal(actor.task.runs.length, 0);
+    }
+  }
+  for (const [role, host] of Object.entries(hosts)) addExecutionRun(f.root, `self-${role}`, host);
+  snapshot = f.store.snapshot();
   for (const actor of snapshot.actors) {
     const card = cards[actor.agent];
     assert.deepEqual([actor.mode, actor.zone, actor.label], ['work', 'work', '工作中']);
@@ -651,8 +704,9 @@ test('自建进行中任务出现在对应工位，派单仍优先且独立计�
     assert.equal(actor.task.interactionAnchor, '#交互记录');
     assert.deepEqual(actor.tasks, [actor.task]);
     assert.deepEqual(actor.activeTasks.map(task => task.card), [card]);
-    assert.deepEqual(actor.task.runs, []);
-    assert.deepEqual(actor.workload, {parallel: 0, running: 0, queued: 0, coaching: 0, attention: 0, active: 1});
+    assert.equal(actor.task.runs.length, 1);
+    assert.equal(actor.task.runs[0].source, 'task_run');
+    assert.deepEqual(actor.workload, {parallel: 1, running: 1, queued: 0, coaching: 0, attention: 0, active: 1});
   }
 
   const codex = () => f.store.snapshot().actors.find(actor => actor.agent === 'codex');
@@ -660,13 +714,14 @@ test('自建进行中任务出现在对应工位，派单仍优先且独立计�
   f.run('queued', {sender: 'codex'});
   let actor = codex();
   assert.equal(actor.mode, 'work');
-  assert.equal(actor.workload.parallel, 0);
+  assert.equal(actor.workload.parallel, 1);
   f.run('running', {sender: 'codex'});
   actor = codex();
   assert.equal(actor.mode, 'work');
   assert.equal(actor.task.id, 'py:one');
-  assert.deepEqual(actor.activeTasks.map(task => task.state), ['running', 'in_progress']);
-  assert.equal(actor.workload.parallel, 1);
+  assert.ok(actor.activeTasks.some(task => task.id === 'py:one' && task.state === 'running'));
+  assert.ok(actor.activeTasks.some(task => task.card === cards.codex));
+  assert.equal(actor.workload.parallel, 2);
 
   writeSelfManagedCard(f.root, 'self-codex', 'codex', 'closed');
   assert.deepEqual(codex().activeTasks.map(task => task.id), ['py:one']);
@@ -784,6 +839,8 @@ test('Gemini 感知本机活动，无任务卡时仍留在休息区', t => {
     assert.deepEqual(actor.activity, { available: 1, stale: true, sessions: 1, steps: 100 });
 
     const localCard = writeSelfManagedCard(f.root, 'gemini-local', 'antigravity');
+    assert.equal(gemini().task, null, '仅 in_progress 和所有权不算活动');
+    addExecutionRun(f.root, 'gemini-local', 'antigravity', { now: new Date(now).toISOString() });
     assert.equal(gemini().task.card, localCard, '本机会话活动保留已关联的自建卡');
     writeSelfManagedCard(f.root, 'gemini-local', 'antigravity', 'closed');
     assert.equal(gemini().task, null);
@@ -792,7 +849,7 @@ test('Gemini 感知本机活动，无任务卡时仍留在休息区', t => {
     f.run('running');
     assert.equal(gemini().label, '指导中');
     f.run('completed');
-    assert.equal(gemini().zone, 'meeting');
+    assert.equal(gemini().zone, 'lounge');
     f.summary('closed');
     assert.equal(gemini().localWork, true);
 
@@ -872,6 +929,7 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
   const db = f.db();
   db.prepare('UPDATE tasks SET mirror_path=? WHERE id=?').run(projectCard, 'old');
   db.close();
+  addExecutionRun(f.root, 'ad-a2n7_自建卡', 'dsh');
   f.run('running', { task_id: 'old', sender: '', transcript: '项目/Example Project/26112614_项目卡.md' });
 
   const snapshot = f.store.snapshot();
@@ -935,6 +993,87 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
     delete require.cache[main];
   }
   t.after(() => URL.revokeObjectURL(plugin.workerURL));
+  await t.test('independent preferences survive a simulated plugin restart', async () => {
+    const commands = new Map();
+    let persisted = { officeInitialized: true };
+    const calls = [];
+    const restart = async () => {
+      const instance = new plugin.constructor();
+      instance.app = { workspace: { getLeavesOfType(type) {
+        return [{ view: { scheduleRefresh: () => calls.push(type) } }];
+      } } };
+      instance.loadData = async () => JSON.parse(JSON.stringify(persisted));
+      instance.saveData = async data => { persisted = JSON.parse(JSON.stringify(data)); };
+      instance.settings = await instance.loadData();
+      instance.addCommand = cmd => commands.set(cmd.id, cmd.callback);
+      instance.refreshExplorerHistory = () => calls.push('explorer');
+      instance.syncNativeGraphs = async () => calls.push('native');
+      instance.installHistoryCommands();
+      return instance;
+    };
+    const opts = plugin.graphLayout.historyOptions;
+    const initial = await restart();
+    assert.ok(opts(initial.settings).showHistory && opts(initial.settings, 'explorer').showHistory);
+    await commands.get('toggle-task-history-graph')();
+    assert.deepEqual(calls.splice(0), ['agentdeck-graph', 'native']);
+    const next = await restart();
+    assert.equal(opts(next.settings).showHistory, false);
+    assert.equal(opts(next.settings, 'explorer').showHistory, true);
+    await commands.get('toggle-task-history-explorer')();
+    assert.deepEqual(calls.splice(0), ['explorer']);
+    await commands.get('toggle-task-history-graph')();
+    await commands.get('toggle-task-history-cancelled')();
+    const final = await restart();
+    assert.equal(opts(final.settings).showHistory, true);
+    assert.equal(opts(final.settings, 'explorer').showHistory, false);
+    assert.equal(opts(final.settings, 'local').showHistory, true);
+    assert.equal(opts(final.settings).showCancelled, true);
+    assert.equal(final.settings.officeInitialized, true);
+    assert.equal(await final.toggleCoordinatorRetention('hub'), true);
+    const restored = await restart();
+    assert.deepEqual(restored.settings.retainedCoordinators, ['hub']);
+    assert.equal(await restored.toggleCoordinatorRetention('hub'), false);
+    restored.saveData = async () => { throw new Error('write failed'); };
+    await assert.rejects(restored.toggleCoordinatorRetention('hub'), /write failed/);
+    assert.deepEqual(restored.settings.retainedCoordinators, []);
+  });
+  await t.test('native graph filters preserve existing queries, colors and local neighbors', async () => {
+    const instance = new plugin.constructor();
+    instance.graphLayout = plugin.graphLayout;
+    instance.settings = { appliedGraphPresetVersion: 4, appliedGraphPresetHash: 'p',
+      appliedLocalGraphLeaves: { local: '4:p' }, showGraphHistory: false, showExplorerHistory: false };
+    const base = { search: 'tag:#user -[status:cancelled]', colorGroups: [{ query: 'custom' }] };
+    const native = { options: { ...base } };
+    let local = { ...base };
+    const leaf = { id: 'local', getViewState: () => ({ type: 'localgraph', state: { options: local } }),
+      setViewState: async vs => { local = vs.state.options; } };
+    instance.app = {
+      internalPlugins: { getPluginById: () => ({ enabled: true, instance: native }) },
+      workspace: { getLeavesOfType: type => type === 'localgraph' ? [leaf] : [] },
+    };
+    instance.readGraphPreset = () => ({ version: 4, hash: 'p', global: {}, local: {} });
+    instance.saveData = async () => {};
+    await instance.syncNativeGraphs();
+    assert.match(native.options.search, /review_status:passed/);
+    assert.deepEqual(local, base);
+    instance.settings.showGraphHistory = true;
+    instance.settings.showCancelledTasks = true;
+    await instance.syncNativeGraphs();
+    assert.deepEqual(native.options, { ...base, search: 'tag:#user' });
+    assert.deepEqual(local, native.options);
+    const frontmatters = new Map([
+      ['Projects/X/ad-x.1_Active.md', { status: 'running' }],
+      ['Projects/X/ad-x.2_Closed.md', { status: 'closed' }],
+      ['Projects/X/ad-x.3_Cancelled.md', { status: 'cancelled' }],
+    ]);
+    instance.app.vault = { getAbstractFileByPath: p => frontmatters.has(p) ? { path: p } : null };
+    instance.app.metadataCache = { getFileCache: f => ({ frontmatter: frontmatters.get(f.path) }) };
+    const renderer = {
+      nodes: [...frontmatters.keys()].map(id => ({ id, weight: 1, getDisplayText: () => id }))
+    };
+    instance.applyGraphNodeMetadata(renderer, false);
+    assert.deepEqual(renderer.nodes.map(n => n._adHistorical), [false, true, true]);
+  });
   plugin.rootDocuments = () => [];
   plugin.documentLeaf = () => null;
   const view = plugin.createView({ app });
@@ -949,6 +1088,8 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
   view.details = {
     ownerDocument: doc,
     append() {},
+    querySelector() { return null; },
+    scrollTop: 0,
     replaceChildren() { rendered.length = 0; },
     showModal() { this.open = true; },
     close() { this.open = false; }
@@ -967,7 +1108,7 @@ test('办公室保留短号，工位和详情弹窗可打开原卡与交互锚�
   assert.deepEqual(opened, [projectCard, selfCard, [projectCard + '#交互记录', projectCard], selfCard]);
 });
 
-test('收紧工位统计：仅 in_progress/running 占工位，open/queued/async/deferred/completed 一律不占工位', t => {
+test('工位统计：只有新鲜执行记录占工位，状态、所有权或租约本身不占工位', t => {
   const f = fixture(t), db = f.db();
   try {
     db.prepare("UPDATE tasks SET status='queued'").run();
@@ -984,11 +1125,68 @@ test('收紧工位统计：仅 in_progress/running 占工位，open/queued/async
       assert.equal(actor.workload.parallel, 0, actor.agent);
       assert.notEqual(actor.zone, 'work', actor.agent);
     }
+    for (const actor of snap.actors) {
+      assert.ok(![actor.task, ...actor.activeTasks, ...actor.tasks].some(t => ['async','completed'].includes(t?.state)));
+    }
+    assert.ok(snap.workbench.current.some(t => t.status === 'in_progress' && t.async === true));
+    assert.ok(snap.workbench.current.some(t => t.status === 'completed'));
     writeSelfManagedCard(f.root, 'ad-run1_进行中', 'dsh', 'in_progress');
-    const dsh = f.store.snapshot().actors.find(a => a.agent === 'dsh');
+    let dsh = f.store.snapshot().actors.find(a => a.agent === 'dsh');
+    assert.notEqual(dsh.zone, 'work', '仅 in_progress 与所有权不构成活动');
+    assert.equal(dsh.mode, 'idle');
+    addExecutionRun(f.root, 'ad-run1_进行中', 'dsh');
+    dsh = f.store.snapshot().actors.find(a => a.agent === 'dsh');
     assert.equal(dsh.zone, 'work');
     assert.equal(dsh.mode, 'work');
+    assert.equal(dsh.workload.running, 1);
   } finally { db.close(); }
+});
+
+test('交互静默过期和已完成待审卡不再驱动工位忙碌，残余运行仍保留历史', t => {
+  const f = fixture(t);
+  const card = '其他任务/exp-1_过期测试.md';
+  fs.writeFileSync(path.join(f.root, card),
+    '---\nsource: python\ntask_id: exp-1\nraw_key: by-id/exp-1\nagent: codex\nstatus: in_progress\nreview_status: pending\ntitle: exp\n---\n');
+  addExecutionRun(f.root, 'exp-1', 'codex', {
+    now: new Date(Date.now() - 16 * 60 * 1000).toISOString(),
+  });
+  let actor = f.store.snapshot().actors.find(a => a.agent === 'codex');
+  assert.notEqual(actor.zone, 'work', 'silent run older than 15 minutes is not busy');
+  assert.equal(actor.mode, 'idle');
+  const task = f.store.snapshot().tasks.find(t => t.task_id === 'exp-1');
+  assert.equal(task.checkpoint, 'in_progress', 'expiry keeps task status and resumability');
+  assert.equal(task.executionActive, false);
+
+  addExecutionRun(f.root, 'exp-1', 'codex');
+  fs.writeFileSync(path.join(f.root, card), fs.readFileSync(path.join(f.root, card), 'utf8')
+    .replace('status: in_progress', 'status: completed'));
+  const snapshot = f.store.snapshot();
+  actor = snapshot.actors.find(a => a.agent === 'codex');
+  assert.notEqual(actor.zone, 'work', 'completed pending review stops driving busy state');
+  const completed = snapshot.tasks.find(t => t.task_id === 'exp-1');
+  assert.equal(completed.executionActive, false);
+  assert.equal(completed.runs.length, 0, 'residual running row is not shown as live work');
+  assert.ok(snapshot.workbench.current.some(row => row.taskId === 'exp-1' && row.status === 'completed'));
+  assert.equal(snapshot.workbench.current.find(row => row.taskId === 'exp-1').executionActive, false);
+});
+
+test('完成待审卡隐藏交互残余，但保留仍在运行的真实派单 worker', t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.dir, '断点摘要.md'),
+    '---\ntask_id: live-worker\ntitle: 中文核对\nstatus: completed\nreview_status: pending\n---\n');
+  f.run('running', { task_id: 'live-worker' });
+  const snapshot = f.store.snapshot();
+  const actor = snapshot.actors.find(item => item.agent === 'codex');
+  assert.equal(actor.zone, 'work');
+  assert.equal(actor.mode, 'work');
+  const task = snapshot.tasks.find(item => item.task_id === 'live-worker');
+  assert.equal(task.checkpoint, 'completed');
+  assert.equal(task.executionActive, true);
+  assert.equal(task.runs.length, 1);
+  const row = snapshot.workbench.current.find(item => item.taskId === 'live-worker');
+  assert.ok(row);
+  assert.equal(row.status, 'completed');
+  assert.equal(row.executionActive, true);
 });
 
 test('reader.cjs 双向兼容新版 [!ad-goal] + H3 本地时间交接卡与历史裸 ad:goal + H2 UTC 旧卡', t => {
@@ -1482,7 +1680,7 @@ test('en 仓库扫描 Projects/Inbox、Summary.md 并提供英文标签', async 
   const raw = path.join(f.root, '.agentdeck/raw/Projects/Alpha');
   fs.mkdirSync(raw, { recursive: true });
   fs.writeFileSync(path.join(raw, 'en-1.run.json'), JSON.stringify({
-    run_id: 'en-1', task_id: 'en-1', agent: 'codex', round: 1, state: 'running',
+    pid: process.pid, run_id: 'en-1', task_id: 'en-1', agent: 'codex', round: 1, state: 'running',
     started_at: new Date().toISOString(), transcript: 'Projects/Alpha/Transcript.md'
   }));
   f.db.close();
@@ -1779,14 +1977,14 @@ test('telemetry 用运行身份去重 sql/raw 同一轮，并吸收无卡片的�
   assert.equal(orphan.durationSec, 60);
 });
 
-test('main.js 遥测视图与 office-canvas 英文界面本地化，中文保持不变', t => {
+test('main.js 遥测视图与 office-canvas 中英文标签和评分覆盖说明', t => {
   const previousDay = new Date(Date.now() + 8 * 3_600_000 - 86_400_000).toISOString().slice(0, 10);
   const runs = [
     { day: previousDay, project: 'Example Project', agent: 'codex', model: 'gpt-6.2-sol', effort: 'high', ok: true, firstPass: true, firstPassScore: 1, inputTokens: 1000, cachedTokens: 600, durationSec: 12 },
     { day: previousDay, project: 'Example Project', agent: 'dsh', model: 'deepseek-v4.1-flash', effort: 'default', ok: false, firstPass: false, firstPassScore: 0, inputTokens: 500, cachedTokens: 0, durationSec: 20 },
   ];
   const en = renderTelemetryView(runs, 'en');
-  for (const label of ['All projects', '7d', '14d', '30d', 'Calls', '2', 'First pass', '50%', 'Cache', '40%',
+  for (const label of ['All projects', '7d', '14d', '30d', 'Calls', '2', 'First-pass score', '50%', 'Cache', '40%',
     'Model mix', 'gpt-6.2-sol', 'deepseek-v4.1-flash', '100%', '0%']) {
     assert.ok(en.includes(label), label + ' missing from ' + en.join(' | '));
   }
@@ -1794,9 +1992,18 @@ test('main.js 遥测视图与 office-canvas 英文界面本地化，中文保持
   assert.ok(renderTelemetryView([], 'en').includes('No telemetry in this range'));
 
   const zh = renderTelemetryView(runs, 'zh');
-  for (const label of ['全部项目', '调用', '首通', '缓存', '模型分布', '2', '1 次', '50%', '100%']) {
+  for (const label of ['全部项目', '调用', '首通得分', '缓存占比', '模型分布', '2', '1 次', '50%', '100%']) {
     assert.ok(zh.includes(label), label + ' missing from ' + zh.join(' | '));
   }
+
+  assert.ok(en.some(text => text.includes('2 of 2 calls scored')));
+  assert.ok(zh.some(text => text.includes('2 次调用中有 2 条评分')));
+  const missingCache = renderTelemetryView([runs[0], { ...runs[1], cachedTokens: null }], 'zh');
+  assert.ok(missingCache.includes('60%'));
+  assert.ok(missingCache.some(text => text.includes('缓存记录 1/2')));
+  assert.ok(missingCache.some(text => text.includes('完成 1/2')));
+  const partial = renderTelemetryView([...runs, { ...runs[0], firstPass: null, firstPassScore: null }], 'zh');
+  assert.ok(partial.some(text => text.includes('3 次调用中有 2 条评分（67%）')));
 
   const canvasArt = require('../.obsidian/plugins/deck-office/office-canvas.js');
   assert.equal(canvasArt.logLine('{"type":"turn.started"}', 'en'), 'Round started');
@@ -1853,3 +2060,289 @@ test('已删除 Python 卡片的 SQLite 孤儿镜像记录不再占工位，但�
   assert.equal(gemini.zone, 'lounge');
   assert.equal(gemini.workload.parallel, 0);
 });
+
+test('项目枢纽与子枢纽不进入当前任务、计数、提醒或工位，普通叶子卡仍计数', (t) => {
+  const f = fixture(t), db = f.db();
+  db.exec('ALTER TABLE tasks ADD COLUMN task_file TEXT; ALTER TABLE tasks ADD COLUMN worker_pid INTEGER; ALTER TABLE tasks ADD COLUMN no_card INTEGER');
+  db.exec("UPDATE tasks SET status='closed' WHERE id='old'");
+  db.exec([
+    'CREATE TABLE staged_commands (id TEXT PRIMARY KEY, task_id TEXT, command TEXT, cwd TEXT, purpose TEXT, created_at TEXT, status TEXT)',
+    'CREATE TABLE notices (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, message TEXT, created_at TEXT, delivered_at TEXT)',
+  ].join(';'));
+  const now = new Date().toISOString();
+  const projectDir = path.join(f.root, '项目', 'Hub Project');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const write = (name, body) => fs.writeFileSync(path.join(projectDir, name), body);
+  write('Hub Project.md', '---\nad_type: project_hub\nproject: Hub Project\ntask_id: hub-office\n---\n');
+  write('ad-hp.1_Active Sub Hub.md',
+    '---\nad_type: sub_hub\nproject: Hub Project\ntask_id: sub-active\ncode: ad-hp.1\nstatus: active\nagent: codex\n---\n\n'
+    + '<div class="ad-header"><span class="ad-code">ad-hp.1</span> '
+    + '<span class="ad-title">Active Sub Hub</span> <span class="ad-hub-role ad-hub-role-coordinator">统筹</span></div>\n\n'
+    + '> [!ad-goal] 定位与目标\n\n'
+    + '## 直属目录\n\n'
+    + '- <span class="ad-hub-role ad-hub-role-task">执行</span> <span class="ad-code">ad-hp.3</span> [[项目/Hub Project/ad-hp.3_Leaf|叶子任务]]\n');
+  write('ad-hp.2_Archived Sub Hub.md',
+    '---\nad_type: sub_hub\nproject: Hub Project\ntask_id: sub-archived\ncode: ad-hp.2\nstatus: archived\nagent: codex\n---\n');
+  write('ad-hp.3_Leaf.md',
+    '---\ntask_id: leaf-1\nproject: Hub Project\ncode: ad-hp.3\ntitle: 叶子任务\nstatus: in_progress\nagent: codex\nupdated_at: '
+    + now + '\n---\n\n# Progress\n');
+
+  // Legacy SQLite rows bound to coordinator cards would look like running work without the hub filter.
+  const insertTask = db.prepare(
+    'INSERT INTO tasks(id,agent,status,title,updated_at,mirror_path,task_file,worker_pid,no_card) VALUES (?,?,?,?,?,?,?,?,?)'
+  );
+  insertTask.run('hub-office', 'codex', 'running', '项目枢纽', now, '项目/Hub Project/Hub Project.md', null, null, 0);
+  insertTask.run('sub-active', 'codex', 'running', '活跃子枢纽', now, '项目/Hub Project/ad-hp.1_Active Sub Hub.md', null, null, 0);
+  insertTask.run('sub-archived', 'codex', 'running', '归档子枢纽', now, '项目/Hub Project/ad-hp.2_Archived Sub Hub.md', null, null, 0);
+  insertTask.run('leaf-1', 'codex', 'running', '叶子任务', now, '项目/Hub Project/ad-hp.3_Leaf.md', null, process.pid, 0);
+  const insertCommand = db.prepare('INSERT INTO staged_commands VALUES (?,?,?,?,?,?,?)');
+  insertCommand.run('cmd-sub', 'sub-active', 'echo sub', '.', '子枢纽命令', now, 'staged');
+  insertCommand.run('cmd-leaf', 'leaf-1', 'echo leaf', '.', '叶子命令', now, 'staged');
+  const insertNotice = db.prepare('INSERT INTO notices VALUES (?,?,?,?,?,NULL)');
+  insertNotice.run(1, null, 'web_handoff', JSON.stringify({ cardCode: 'ad-hp.1' }), now);
+  insertNotice.run(2, null, 'web_handoff', JSON.stringify({ cardCode: 'ad-hp.2' }), now);
+  insertNotice.run(3, null, 'web_handoff', JSON.stringify({ cardCode: 'ad-hp.3', summary: '叶子交接' }), now);
+  db.close();
+
+  const snap = f.store.snapshot();
+  const coordinatorIds = ['hub-office', 'sub-active', 'sub-archived'];
+  for (const id of coordinatorIds) {
+    assert.equal(snap.tasks.some((task) => task.task_id === id), false, id + ' surfaced as a task');
+  }
+  assert.equal(snap.tasks.some((task) => task.task_id === 'leaf-1'), true);
+
+  const workbench = snap.workbench;
+  assert.deepEqual(workbench.current.map(({ code }) => code), ['ad-hp.3']);
+  assert.equal(workbench.current.some(({ code, taskId }) =>
+    ['ad-hp.1', 'ad-hp.2'].includes(code) || coordinatorIds.includes(taskId)), false);
+  const project = workbench.projects.find(({ name }) => name === 'Hub Project');
+  assert.equal(project.hub, '项目/Hub Project/Hub Project.md');
+  assert.deepEqual(project.counts, {
+    in_progress: 0, async: 0, open: 0, blocked: 0, deferred: 0, completed: 0, attention: 1, delivered: 0,
+  });
+  assert.equal(project.current, 1);
+  assert.equal(workbench.totals.in_progress, 0, 'handoff belongs to one group only');
+  assert.equal(workbench.totals.attention, 1, 'the leaf handoff alert still counts');
+  assert.equal(workbench.totals.commands, 1);
+
+  assert.deepEqual(snap.pendingAlerts.stagedCommands.map(({ taskId }) => taskId), ['leaf-1']);
+  assert.deepEqual(snap.pendingAlerts.handoffs.map(({ code }) => code), ['ad-hp.3']);
+
+  const codex = snap.actors.find(({ agent }) => agent === 'codex');
+  assert.deepEqual([codex.zone, codex.mode], ['work', 'work']);
+  assert.deepEqual(codex.activeTasks.map(({ task_id }) => task_id), ['leaf-1']);
+  assert.deepEqual(snap.actors.filter(({ zone }) => zone === 'work').map(({ agent }) => agent), ['codex']);
+  for (const actor of snap.actors) {
+    for (const task of [...actor.activeTasks, ...actor.tasks]) {
+      assert.equal(coordinatorIds.includes(task.task_id), false, actor.agent + ' seated ' + task.task_id);
+    }
+  }
+});
+
+test('workbench separates pending, deferred, history and explicit GPU wait', () => {
+  const { buildWorkbench } = require('../.obsidian/plugins/deck-office/workbench.cjs');
+  const entries = [
+    ['completed', 'passed'], ['closed', 'pending'], ['cancelled', 'failed'],
+    ['completed', 'pending'], ['paused', 'failed'], ['async'], ['running'],
+    ['blocked', 'pending'], ['todo'], ['completed', 'failed'],
+  ].map(([status, review_status], i) => ({
+    file: 'Projects/X/' + i + '.md', modified: 100,
+    data: { status, review_status, task_id: String(i), needs_decision: i === 7 },
+  }));
+  const result = buildWorkbench({ entries, now: 101, timestamp: () => 100, taskCode: () => '',
+    pendingAlerts: { handoffs: [], stagedCommands: [] } });
+  assert.deepEqual(result.recent.map(t => t.taskId), ['0', '1']);
+  assert.deepEqual(result.history.map(t => t.taskId), ['0', '1', '2']);
+  assert.deepEqual(result.deferred.map(t => t.taskId), ['4']);
+  assert.deepEqual(result.current.map(t => t.reason || t.group).sort(),
+    ['acceptance', 'async', 'decision', 'in_progress', 'open', 'review_failed']);
+  assert.equal(result.totals.attention, 3);
+});
+
+
+test('16.8.2 and 16.8.4: SQL mirrors and expired runs cannot light Codex or inherit its old clock', t => {
+  const f = fixture(t), db = f.db();
+  db.exec("ALTER TABLE tasks ADD COLUMN started_at TEXT; ALTER TABLE tasks ADD COLUMN worker_pid INTEGER;");
+  db.exec("UPDATE tasks SET status='running', started_at='2026-12-14T14:50:15Z'; INSERT INTO tasks(id,agent,status) VALUES ('four','codex','running')");
+  db.close();
+  const now = Date.parse('2026-12-14T16:27:20Z');
+  const store = new OfficeStore(f.root, { quota:false, now: () => now });
+  t.after(() => store.close());
+  addExecutionRun(f.root, 'four', 'codex', {now:'2026-12-14T15:28:15Z'});
+  f.run('running', {pid:null, sender:''});
+  const snap = store.snapshot();
+  assert.equal(snap.actors[1].workload.parallel, 0);
+  assert.equal(snap.actors[1].mode, 'idle');
+  assert.ok(snap.tasks.every(task => !task.executionActive && task.mode !== 'work' && !task.pulse));
+  addExecutionRun(f.root, 'old', 'dsh', {now:new Date(now-30000).toISOString()});
+  addExecutionRun(f.root, 'old', 'claude', {now:new Date(now-80000).toISOString()});
+  const actors = store.snapshot().actors;
+  assert.equal(actors[1].workload.parallel, 0);
+  assert.equal(actors[2].pulse.elapsedMs, 80000);
+  assert.equal(actors[3].pulse.elapsedMs, 30000);
+});
+
+test('only fresh explicit review lights the reviewer on completed/pending', t => {
+  const f = fixture(t);
+  const card = writeSelfManagedCard(f.root, 'review-task', 'codex', 'completed');
+  const file = path.join(f.root, card);
+  fs.writeFileSync(file, fs.readFileSync(file,'utf8').replace('status: completed','status: completed\nreview_status: pending'));
+  addExecutionRun(f.root, 'review-task','codex');
+  addExecutionRun(f.root, 'review-task','dsh',{kind:'review'});
+  const snap=f.store.snapshot();
+  assert.equal(snap.actors[1].workload.parallel,0);
+  assert.equal(snap.actors[3].workload.parallel,1);
+  assert.equal(snap.actors[3].label,'复审中');
+  assert.ok(snap.workbench.current.some(task => task.executionActive));
+});
+
+test('DeckOffice plugin changeCardStatus updates card, SQLite, selfWriteGuard, and returns stale chunks on closure', async t => {
+  const f = boardFixture(t, 'zh');
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-office-ws-'));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(workspace, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workspace, 'src', 'app.ts'), 'export const ok = true;\n', 'utf8');
+  const ctxDir = path.join(workspace, '.agentdeck', 'state', 'context');
+  fs.mkdirSync(ctxDir, { recursive: true });
+  fs.writeFileSync(path.join(ctxDir, 'MAP.md'), '# MAP\n', 'utf8');
+  fs.writeFileSync(path.join(ctxDir, 'sample.md'), [
+    '---',
+    'title: Sample Architecture',
+    'read-when: Updating app.ts',
+    'covers-files: ["src/*.ts"]',
+    'updated-at: 2026-12-15T00:00:00Z',
+    '---',
+    '# Sample',
+  ].join('\n'), 'utf8');
+
+  const relCard = '项目/AgentDeck/ad-dk.88_CloseTest.md';
+  const absCard = path.join(f.root, relCard);
+  fs.mkdirSync(path.dirname(absCard), { recursive: true });
+  const initialCard = [
+    '---',
+    'cssclasses:',
+    '  - ad-card',
+    'source: python',
+    'task_id: task-close-88',
+    'code: ad-dk.88',
+    'title: 结案联动测试',
+    'project: AgentDeck',
+    'status: "completed"',
+    'agent: "codex"',
+    `workspace: ${workspace.replaceAll('\\', '/')}`,
+    'updated_at: "2026-12-15 12:00:00"',
+    '---',
+    '<div class="ad-header"><span class="ad-code">ad-dk.88</span><span class="ad-title">结案联动测试</span></div>',
+    '',
+    '<!-- ad:meta -->',
+    '<div class="ad-meta" data-focus="next" data-status="completed"><span title=""><b>项目</b> AgentDeck</span><span title=""><b>状态</b> 待验收</span><span title=""><b>更新</b> 12-15 12:00</span></div>',
+    '<!-- /ad:meta -->',
+    '',
+    '<!-- ad:done -->',
+    '- Updated `src/app.ts` handler.',
+    '<!-- /ad:done -->',
+    '',
+    '# 进展与执行记录',
+    '',
+    '<!-- ad:interactions -->',
+    '',
+    '## 2026-12-15 12:00:00',
+    '',
+    '- Initial completion',
+    '',
+    '> [!ad-model] model',
+    '> `codex`',
+    '',
+  ].join('\n');
+  fs.writeFileSync(absCard, initialCard, 'utf8');
+  f.insert({ id: 'task-close-88', status: 'completed', changed_files_json: '["src/app.ts"]', mirror_path: relCard });
+  f.db.close();
+
+  class TFile { constructor(file) { this.path = file; this.extension = 'md'; } }
+  class FileSystemAdapter { getBasePath() { return f.root; } }
+  class ItemView { constructor(leaf) { this.app = leaf?.app; } }
+  class Plugin {
+    async loadData() { return { officeInitialized: true }; }
+    async saveData() {}
+    registerView() {}
+    registerMarkdownCodeBlockProcessor() {}
+    registerMarkdownPostProcessor() {}
+    addCommand() {}
+    registerDomEvent() {}
+    registerEvent() {}
+    register() {}
+  }
+  const notices = [];
+  class Notice { constructor(message, duration) { notices.push([message, duration]); } }
+
+  const Module = require('node:module');
+  const load = Module._load;
+  const previousWindow = global.window;
+  global.window = {};
+  t.after(() => { if (previousWindow) global.window = previousWindow; else delete global.window; });
+  Module._load = function (request, ...args) {
+    if (request === 'obsidian') {
+      return { Plugin, ItemView, Notice, TFile, FileSystemAdapter, MarkdownRenderChild: class { register() {} registerEvent() {} }, setIcon() {} };
+    }
+    if (request === './office-canvas.js') {
+      return { loadAtlas: () => ({ ready: Promise.resolve() }), portrait: doc => doc.createElement('canvas') };
+    }
+    return load.call(this, request, ...args);
+  };
+
+  const main = require.resolve('../.obsidian/plugins/deck-office/main.js');
+  let plugin;
+  try {
+    const Office = require(main);
+    plugin = new Office();
+    plugin.app = {
+      vault: {
+        adapter: new FileSystemAdapter(),
+        getAbstractFileByPath: file => fs.existsSync(path.join(f.root, file)) ? new TFile(file) : null,
+        read: async file => fs.readFileSync(path.join(f.root, file.path), 'utf8'),
+        modify: async (file, next) => fs.writeFileSync(path.join(f.root, file.path), next, 'utf8'),
+        getMarkdownFiles: () => [new TFile(relCard)],
+        on() {},
+      },
+      metadataCache: { on() {}, getFileCache() { return null; } },
+      workspace: { on() {}, onLayoutReady() {}, getLeavesOfType: () => [], getActiveFile: () => null },
+    };
+    plugin.manifest = { dir: path.dirname(main) };
+    await plugin.onload();
+  } finally {
+    Module._load = load;
+    delete require.cache[main];
+  }
+  t.after(() => {
+    plugin.quitting = true;
+    clearTimeout(plugin.manualRefreshTimer);
+    plugin.stopWorker?.();
+    if (plugin.workerURL) URL.revokeObjectURL(plugin.workerURL);
+  });
+
+  assert.ok(plugin.cardActions, 'plugin loads card-actions.cjs');
+  assert.ok(plugin.selfWriteGuard, 'plugin initializes selfWriteGuard');
+
+  const cardFile = new TFile(relCard);
+  const res = await plugin.changeCardStatus(cardFile, 'closed');
+  assert.equal(res.changed, true);
+  assert.equal(res.oldStatus, 'completed');
+  assert.equal(res.newStatus, 'closed');
+  assert.equal(plugin.selfWriteGuard.isSuppressed(relCard), true);
+  assert.ok(Array.isArray(res.staleChunks) && res.staleChunks.some(c => c.id === 'sample'));
+
+  const updatedText = fs.readFileSync(absCard, 'utf8');
+  assert.match(updatedText, /^status: "closed"/m);
+  assert.match(updatedText, /data-status="closed"/);
+  assert.match(updatedText, /- 人工状态变更：`completed` → `closed`（待验收 → 已结案）/);
+  assert.doesNotMatch(updatedText, /<!-- ad:status -->/);
+  assert.doesNotMatch(updatedText, /<!-- ad:retained -->/);
+
+  const verifyDb = new DatabaseSync(f.file);
+  const row = verifyDb.prepare('SELECT status FROM tasks WHERE id = ?').get('task-close-88');
+  verifyDb.close();
+  assert.equal(row.status, 'closed');
+  assert.ok(notices.some(([msg]) => String(msg).includes('Sample Architecture')));
+});
+

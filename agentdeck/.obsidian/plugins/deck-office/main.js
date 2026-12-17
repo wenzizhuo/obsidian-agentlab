@@ -1,12 +1,14 @@
 'use strict';
 
-const { Plugin, ItemView, Notice, setIcon, TFile, FileSystemAdapter, MarkdownRenderChild, Menu } = require('obsidian');
+const obsidian = require('obsidian');
+const { Plugin, ItemView, Notice, setIcon, TFile, FileSystemAdapter, MarkdownRenderChild, Menu } = obsidian;
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const fs = require('node:fs');
 const TYPE = 'deck-office';
 const AGENTDECK_GRAPH_TYPE = 'agentdeck-graph';
 const LOCAL_GRAPH_TYPE = 'agentdeck-local-graph';
+const StatusPickerBase = obsidian.FuzzySuggestModal || class {};
 
 // Bilingual UI strings. `zh` is the source layout and remains the fallback so
 // existing zh vaults and tests are unchanged. Values in braces are formatted by
@@ -52,7 +54,7 @@ const UI = {
     reset: ' · 重置 ',
     lastObserved: '上次 ',
     observed: '最近观测 ',
-    activeTasks: '并发活跃任务',
+    activeTasks: '相关任务 · 并行执行',
     switchLog: '切换实时日志',
     openCard: '打开卡片',
     openTaskCard: '打开任务卡',
@@ -89,7 +91,7 @@ const UI = {
     copied: '已复制启动命令',
     copyCommand: '一键复制启动命令',
     webHandoff: 'Web 新交接单',
-    stagedCommand: '待执行暂存命令',
+    stagedCommand: '命令已暂存，执行状态待核实',
     dockFailed: '未能在左侧栏建立独立页签组',
     layoutMissing: '推荐布局缺少办公室页签',
     noMatch: '没有匹配的笔记',
@@ -115,6 +117,14 @@ const UI = {
     remoteLights: { busy: '远端忙碌', idle: '远端空闲', stale: '远端离线' },
     blocked: '阻塞',
     needsHelp: '需协助',
+    changeStatusCommand: '切换当前卡片状态',
+    statusSelectAria: '切换卡片状态',
+    quickCloseLabel: '✓ 结案',
+    quickCloseTitle: '人工直接验收结案（closed）',
+    statusUpdated: '状态已更新：{old} → {next}',
+    statusFailed: '状态切换失败：{error}',
+    staleChunksWarn: '已结案 · 以下上下文分块可能已过期，建议更新：\n{items}',
+    statusPickerPlaceholder: '选择要切换到的目标状态…',
   },
   en: {
     officeTitle: 'Agent Office',
@@ -156,7 +166,7 @@ const UI = {
     reset: ' · resets ',
     lastObserved: 'last ',
     observed: 'Last observed ',
-    activeTasks: 'Active tasks',
+    activeTasks: 'Related tasks · Running',
     switchLog: 'Switch live log',
     openCard: 'Open card',
     openTaskCard: 'Open task card',
@@ -193,7 +203,7 @@ const UI = {
     copied: 'Start command copied',
     copyCommand: 'Copy start command',
     webHandoff: 'New web handoff',
-    stagedCommand: 'Staged command',
+    stagedCommand: 'Command staged, execution unverified',
     dockFailed: 'Could not create a separate tab group in the left sidebar',
     layoutMissing: 'Recommended layout has no office tab',
     noMatch: 'No matching notes',
@@ -219,6 +229,14 @@ const UI = {
     remoteLights: { busy: 'Remote busy', idle: 'Remote idle', stale: 'Remote offline' },
     blocked: 'Blocked',
     needsHelp: 'Needs help',
+    changeStatusCommand: 'Change current card status',
+    statusSelectAria: 'Change card status',
+    quickCloseLabel: '✓ Close',
+    quickCloseTitle: 'Close card manually (closed)',
+    statusUpdated: 'Status updated: {old} → {next}',
+    statusFailed: 'Failed to update status: {error}',
+    staleChunksWarn: 'Closed · Related context chunks may be stale:\n{items}',
+    statusPickerPlaceholder: 'Select target status…',
   }
 };
 const ui = lang => UI[lang] || UI.zh;
@@ -248,7 +266,15 @@ const taskBadge = (status, lang) => {
 };
 const CLOSED_STATES = new Set(['closed', 'cancelled']);
 const isClosedTask = task => CLOSED_STATES.has(task?.state) || CLOSED_STATES.has(task?.checkpoint);
-const taskLabel = task => [task.code, task.title].filter(Boolean).join(' · ');
+function renderTaskLabel(parent, tag, cls, task) {
+  const heading = node(parent, tag, cls, task.title || '');
+  if (task.code) {
+    const chip = node(heading, 'span', 'ad-code', task.code);
+    chip.setAttribute('role', 'button');
+    chip.tabIndex = 0;
+    heading.prepend?.(chip);
+  }
+}
 const needsBadge = (task, lang) => {
   const table = ui(lang);
   return [
@@ -542,7 +568,7 @@ class OfficeView extends ItemView {
       a?.task &&
       !isClosedTask(a.task) &&
       !active.some((task) => task.id === a.task.id) &&
-      a.task.mode &&
+      a.task.mode && a.task.mode !== 'work' &&
       !['idle', 'tired', 'unknown'].includes(a.task.mode)
     ) {
       active.unshift(a.task);
@@ -558,7 +584,7 @@ class OfficeView extends ItemView {
   renderRealtime(panel, a, t) {
     const table = this.table;
     const rows = [];
-    const pulse = (t && pulseLabel(t, this.lang)) || actorPulse(a, this.lang);
+    const pulse = t ? pulseLabel(t, this.lang) : actorPulse(a, this.lang);
     if (pulse) rows.push(['ad-pulse', pulse]);
     const lights = remoteLights(a);
     if (lights.length) rows.push(['ad-remote-lights', lights]);
@@ -584,13 +610,13 @@ class OfficeView extends ItemView {
     const table = this.table;
     const active = this.currentTasks(a);
     const id = active.some((task) => task.id === this.detailTaskId) ? this.detailTaskId : active[0]?.id;
-    const t = (id ? (a.tasks || []).find((task) => task.id === id) || active.find((task) => task.id === id) : null) || null;
+    const t = (id ? active.find((task) => task.id === id) || (a.tasks || []).find((task) => task.id === id) : null) || null;
     const signature = JSON.stringify([a, t?.id]);
     if (signature === this.detailSignature && !showLog) return;
     const sameActor = this.selected === a.key;
     const sameTask = sameActor && this.renderedTaskId === t?.id;
     const showActive = active.length >= 2;
-    const hasLogArea = t?.log || (showActive && t);
+    const hasLogArea = Boolean(t?.log);
     const keepLog = hasLogArea && sameTask && this.logArea && this.logFile === t.log;
     const openLog = showLog || (sameTask && this.logArea?.open);
     if (!keepLog) this.stopLog();
@@ -648,14 +674,14 @@ class OfficeView extends ItemView {
     this.renderRealtime(panel, a, t);
     if (showActive) {
       const section = node(panel, 'section', 'ad-task-section');
-      node(section, 'h4', '', table.activeTasks);
+      node(section, 'h4', '', table.activeTasks + ' · ' + parallel);
       const rows = node(section, 'ul', 'ad-task-list');
       for (const task of active) {
         const row = node(rows, 'li', 'ad-task-row');
         row.dataset.taskId = task.id;
         const selected = task.id === t?.id;
         row.dataset.selected = String(selected);
-        node(row, 'div', 'ad-task-name', taskLabel(task));
+        renderTaskLabel(row, 'div', 'ad-task-name', task);
         const meta = node(row, 'div', 'ad-badges ad-task-meta');
         node(meta, 'span', '', table.roles[task.role]);
         const [text, tone] = task.status === 'needs' ? needsBadge(task, this.lang) : taskBadge(task.status, this.lang);
@@ -670,12 +696,13 @@ class OfficeView extends ItemView {
           const pulseEl = node(row, 'div', 'ad-task-pulse', taskPulse);
           pulseEl.dataset.field = table.pulse;
         }
-        if (a.agent === 'gemini' && task.role === 'executor' && task.model)
+        if (task.role === 'executor' && task.model)
           node(row, 'div', 'ad-task-model', table.model + ' ' + task.model);
         const actions = node(row, 'div', 'ad-links');
-        const select = button(actions, 'ad-link', table.switchLog, () => {
+        const action = task.log ? table.switchLog : (this.lang === 'en' ? 'Details' : '查看详情');
+        const select = button(actions, 'ad-link', action, () => {
           this.detailTaskId = task.id;
-          this.renderActor(a, true);
+          this.renderActor(a, Boolean(task.log));
         });
         select.setAttribute('aria-pressed', String(selected));
         select.dataset.detailControl = 'log:' + task.id;
@@ -685,8 +712,8 @@ class OfficeView extends ItemView {
       }
       rows.scrollTop = taskScrollTop || 0;
     }
-    const title = t ? taskLabel(t) : (a.localWork ? table.emptyLocal : table.emptyIdle);
-    node(panel, t ? 'h4' : 'p', t ? 'ad-task-title' : 'ad-task-empty', title);
+    if (t) renderTaskLabel(panel, 'h4', 'ad-task-title', t);
+    else node(panel, 'p', 'ad-task-empty', a.localWork ? table.emptyLocal : table.emptyIdle);
     const fieldRows = [];
     if (t) {
       fieldRows.push([
@@ -697,7 +724,7 @@ class OfficeView extends ItemView {
       if (t.model) fieldRows.push([table.model, t.model]);
       if (t.round) fieldRows.push([table.round, format(table.roundN, { n: t.round })]);
       fieldRows.push([table.execState, table.states[t.state] || t.state, t.mode || 'idle']);
-      fieldRows.push([
+      if (t.state !== 'async') fieldRows.push([
         table.review,
         table.reviews[t.review] || table.notRecorded,
         { pending: 'review', failed: 'needs', passed: 'passed' }[t.review] || 'idle'
@@ -847,8 +874,11 @@ module.exports = class DeckOffice extends Plugin {
       this.manifest.dir || path.join(this.app.vault.configDir, 'plugins', this.manifest.id)
     );
     const localRequire = require('node:module').createRequire(path.join(this.dir, 'main.js'));
+    this.cardActions = localRequire('./card-actions.cjs');
+    this.selfWriteGuard = this.cardActions.createSelfWriteGuard(1500);
     this.art = localRequire('./office-canvas.js');
-    const { createWorkbenchChild } = localRequire('./workbench.js');
+    const { lifecycle } = localRequire('../../../.agentdeck/lifecycle.cjs');
+    const { createWorkbenchChild, writeClipboard, directoryModel, renderDirectory } = localRequire('./workbench.js');
     this.telemetry = localRequire('./telemetry-view.js');
     const WorkbenchChild = createWorkbenchChild(MarkdownRenderChild, setIcon, Notice);
     const TelemetryView = this.telemetry.createTelemetryView(ItemView, Menu);
@@ -882,6 +912,7 @@ module.exports = class DeckOffice extends Plugin {
     if (this.lang === 'zh' && fs.statSync(path.join(root, 'Other Tasks'), { throwIfNoEntry: false })?.isDirectory()) {
       this.inboxTitle = 'Other Tasks';
     }
+    this.directoryRefreshers = new Set();
     this.listeners = new Set();
     this.workers = new Set();
     this.tailSeq = 0;
@@ -901,12 +932,354 @@ module.exports = class DeckOffice extends Plugin {
     for (const type of [this.telemetry.TYPE, ...this.telemetry.LEGACY_TYPES]) {
       this.registerView(type, (leaf) => new TelemetryView(leaf, this, type));
     }
+    // Match graph project order independently of workbench activity sorting.
+    let colors;
+    this.projectColors = () => {
+      if (colors) return colors;
+      const projects = new Map();
+      for (const note of this.app.vault.getMarkdownFiles()) {
+        const match = note.path.match(/^((?:项目|Projects)\/([^/]+))\//);
+        if (!match) continue;
+        const [, folderPath, name] = match;
+        if (!projects.has(name)) projects.set(name, { name, folderPath });
+        const meta = this.app.metadataCache.getFileCache(note)?.frontmatter;
+        if (this.graphLayout.classifyNode({path:note.path, frontmatter:meta}) === 'project_hub' && meta?.graph_color) {
+          projects.get(name).graphColor = meta.graph_color;
+        }
+      }
+      const ordered = [...projects.values()].sort((a, b) =>
+        a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.name.localeCompare(b.name, 'en'));
+      colors = this.graphLayout.resolveProjectColorMap(ordered, this.readGraphPreset()).projects;
+      return colors;
+    };
+    if (this.app.metadataCache?.on) this.registerEvent(this.app.metadataCache.on('changed', note => {
+      if (this.selfWriteGuard?.isSuppressed(note?.path)) return;
+      const frontmatter = this.app.metadataCache.getFileCache(note)?.frontmatter;
+      if (this.graphLayout.classifyNode({path:note.path, frontmatter}) === 'project_hub') colors = null;
+    }));
+    let codeIndex;
+    const knownCodes = () => {
+      if (!codeIndex) {
+        codeIndex = new Set();
+        for (const note of this.app.vault.getMarkdownFiles()) {
+          const id = note.basename.match(/^([a-z][a-z0-9]*-[a-z0-9.]+)(?:_|$)/i)?.[1];
+          if (id) codeIndex.add(id.toLowerCase());
+        }
+      }
+      return codeIndex;
+    };
+    if (this.app.vault.on) for (const event of ['create', 'rename', 'delete']) {
+      this.registerEvent(this.app.vault.on(event, () => { codeIndex = null; colors = null; }));
+    }
+    // Decorate only rendered card text. Keep the link title navigable and the source intact.
+    this.registerMarkdownPostProcessor?.((el, ctx) => {
+      const file = this.app.vault.getAbstractFileByPath(ctx.sourcePath);
+      const fm = file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+      if (!fm?.task_id && !['project_hub', 'sub_hub'].includes(fm?.ad_type)) return;
+      if (!el.querySelectorAll || !el.ownerDocument?.createTreeWalker) return;
+      const en = this.lang === 'en';
+      const linkCard = (line, note, title) => {
+        const a = node(line, 'a', 'internal-link', title);
+        a.dataset.href = note.path;
+        a.href = note.path;
+        a.addEventListener('click', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.app.workspace.openLinkText(note.path, file.path, e.ctrlKey || e.metaKey);
+        });
+      };
+      // Obsidian virtualizes sections. Keep old checkpoints in the source and
+      // reveal them on demand without moving nodes between rendered sections.
+      if (fm.task_id) {
+        const viewHost = el.closest?.('.ad-card');
+        const state = lifecycle({status:fm.status, reviewStatus:fm.review_status,
+          needsDecision:[true, 'true'].includes(fm.needs_decision)});
+        for (const status of el.querySelectorAll('.callout[data-callout="ad-status"]')) {
+          status.dataset.reason = state.delivered ? 'delivered' : state.reason || state.status;
+        }
+        const sourceText = ctx.getSectionInfo?.(el)?.text || '';
+        if (viewHost && (en || /^#\s+Task Overview\b/m.test(sourceText))) {
+          viewHost.classList.add('ad-card-en');
+        }
+        for (const trace of el.querySelectorAll('.callout[data-callout="ad-trace"]')) {
+          const title = trace.querySelector('.callout-title-inner')?.textContent?.trim();
+          if (title === '交接前记录' || title === 'Previous checkpoint') trace.classList.add('ad-legacy-snapshot');
+        }
+        for (const heading of el.querySelectorAll('h2')) {
+          if (/^\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d)?$/.test(heading.textContent.trim())) heading.classList.add('ad-event-time');
+        }
+        for (const heading of el.querySelectorAll('h1')) {
+          if (!/^(进展与执行记录|Progress and Execution History)$/.test(heading.textContent.trim())) continue;
+          if (heading.nextElementSibling?.classList.contains('ad-snapshot-toggle')) continue;
+          if (!/^> \[!ad-trace\]- (交接前记录|Previous checkpoint)\s*$/m.test(sourceText)) continue;
+          const toggle = el.ownerDocument.createElement('button');
+          toggle.className = 'ad-snapshot-toggle';
+          const refresh = () => {
+            const shown = this.visibleSnapshots?.has(ctx.sourcePath);
+            toggle.textContent = en ? (shown ? 'Hide previous checkpoints' : 'Show previous checkpoints')
+              : (shown ? '隐藏旧版交接快照' : '查看旧版交接快照');
+            toggle.setAttribute('aria-expanded', String(!!shown));
+          };
+          toggle.addEventListener('click', () => {
+            const paths = this.visibleSnapshots ??= new Set();
+            if (paths.has(ctx.sourcePath)) paths.delete(ctx.sourcePath);
+            else paths.add(ctx.sourcePath);
+            for (const box of el.ownerDocument.querySelectorAll('.ad-snapshot-section')) {
+              if (box.dataset.adSource === ctx.sourcePath) box.classList.toggle('ad-hide-snapshots', paths.has(ctx.sourcePath) === false);
+            }
+            refresh();
+          });
+          heading.after(toggle);
+          refresh();
+        }
+        if (el.querySelector('.ad-legacy-snapshot') && ctx.getSectionInfo?.(el)?.text?.includes('# ' + (en ? 'Progress and Execution History' : '进展与执行记录'))) {
+          el.classList.add('ad-snapshot-section');
+          el.dataset.adSource = ctx.sourcePath;
+          el.classList.toggle('ad-hide-snapshots', !this.visibleSnapshots?.has(ctx.sourcePath));
+        }
+      }
+      const metaBar = el.querySelector('.ad-meta');
+      if (metaBar && fm.task_id && !['project_hub','sub_hub'].includes(fm.ad_type) && !metaBar.getAttribute('data-status') && typeof fm.status === 'string') {
+        metaBar.setAttribute('data-status', fm.status.trim().toLowerCase());
+      }
+      if (metaBar && fm.task_id && !['project_hub','sub_hub'].includes(fm.ad_type) && !metaBar.querySelector('.ad-status-control')) {
+        this.mountCardStatusControl(metaBar, file, 'task', fm.status);
+      }
+      if (metaBar && fm.task_id && !['project_hub','sub_hub'].includes(fm.ad_type) && !el.querySelector('.ad-card-nav')) {
+        const index = new Map();
+        const related = new Map();
+        const entries = [];
+        const register = note => {
+          const data = this.app.metadataCache.getFileCache(note)?.frontmatter;
+          if (!data?.code && data?.ad_type !== 'project_hub') return;
+          if (data.status === 'cancelled' && !this.settings.showCancelledTasks) return;
+          const entry = { note, data };
+          entries.push(entry);
+          for (const key of [data.code, data.task_id, note.path, note.basename, ...[data.aliases].flat()]) if (key) index.set(key, entry);
+        };
+        for (const note of file.parent?.children || []) if (note.extension === 'md') register(note);
+        const add = (entry, label) => {
+          if (entry && entry.note !== file && !related.has(entry)) related.set(entry, label);
+        };
+        const resolve = key => {
+          if (typeof key !== 'string') return;
+          const path = key.replace(/^!?\[\[/, '').split(/[|#\]]/)[0].replace(/\.md$/, '');
+          return index.get(path) || index.get(path + '.md');
+        };
+        const project = entries.find(e => e.data.ad_type === 'project_hub' && e.data.project === fm.project);
+        const parents = [];
+        let parent = resolve(fm.parent);
+        while (parent && parent !== project && parent.note !== file && !parents.includes(parent)) {
+          parents.unshift(parent);
+          parent = resolve(parent.data.parent);
+        }
+        const siblings = [];
+        for (const [field, label, inverse] of [
+          ['depends_on', en ? 'Depends on' : '依赖', en ? 'Required by' : '被依赖'],
+          ['derived_from', en ? 'Derived from' : '派生自', en ? 'Derived task' : '派生任务'],
+          ['related', en ? 'Related' : '关联', en ? 'Related' : '关联'],
+        ]) {
+          for (const key of [fm[field]].flat()) add(resolve(key), label);
+          for (const entry of entries) if ([entry.data[field]].flat().some(k => resolve(k)?.note === file)) add(entry, inverse);
+        }
+        for (const entry of entries) {
+          if (resolve(entry.data.parent)?.note === file) add(entry, en ? 'Child' : '子任务');
+          if (entry.note !== file && fm.parent && entry.data.parent === fm.parent && !related.has(entry)) siblings.push(entry);
+        }
+        const titleOf = ({data, note}) => (data.title || note.basename).replace(/^[a-z]+\.[\d.]+\s+/i, '');
+        if (project || parents.length || related.size || siblings.length) {
+          const nav = el.ownerDocument.createElement('nav');
+          nav.className = 'ad-card-nav';
+          metaBar.after(nav);
+          if (project || parents.length) {
+            const path = node(nav, 'div', 'ad-card-path');
+            node(path, 'span', 'ad-directory-label', en ? 'Hierarchy' : '所属路径');
+            if (project) linkCard(path, project.note, project.data.project || project.note.basename);
+            for (const entry of parents) {
+              node(path, 'span', 'ad-directory-label', '›');
+              node(path, 'span', 'ad-code', entry.data.code);
+              linkCard(path, entry.note, titleOf(entry));
+            }
+          }
+          const row = (host, entry, label) => {
+            const line = node(host, 'div', 'ad-directory-line');
+            const kind = row.coordinator && row.group === 'deferred' ? (en ? 'Hub' : '统筹') : label;
+            const badge = node(line, 'span', 'ad-directory-label', kind);
+            if (row.retained) badge.title = en ? 'Kept visible for planning' : '已设为常驻统筹';
+            node(line, 'span', 'ad-code', entry.data.code);
+            linkCard(line, entry.note, titleOf(entry));
+          };
+          for (const [entry, label] of related) row(nav, entry, label);
+          if (siblings.length) {
+            const more = node(nav, 'details', '');
+            node(more, 'summary', '', (en ? 'Other siblings' : '其他同级任务') + ' · ' + siblings.length);
+            for (const entry of siblings.sort((a,b) => a.data.code.localeCompare(b.data.code, undefined, {numeric:true}))) {
+              row(more, entry, entry.data.ad_type === 'sub_hub' ? (en ? 'Hub' : '统筹') : (en ? 'Task' : '执行'));
+            }
+          }
+        }
+      }
+      // Suppress only the generated single-parent line already covered by the path.
+      for (const para of el.querySelectorAll('p')) {
+        const anchor = para.querySelector('a.internal-link');
+        if (fm.task_id && !fm.ad_type && fm.parent && anchor &&
+            para.childNodes.length === 3 && para.firstElementChild?.textContent === '关联脉络' &&
+            para.childNodes[1].textContent.trim() === '：父任务' &&
+            anchor.dataset.href?.startsWith(fm.parent + '_') &&
+            this.app.metadataCache.getFirstLinkpathDest(anchor.dataset.href, file.path)) para.classList.add('ad-parent-repeat');
+      }
+      for (const list of el.querySelectorAll('ul')) {
+        if (!fm.task_id || !fm.parent || fm.ad_type || !list.firstElementChild) continue;
+        const items = [...list.children];
+        if (items[0].querySelector('strong')?.textContent !== '父任务') continue;
+        const fields = { '父任务': 'parent', '延续': 'derived_from', '依赖': 'depends_on', '关联': 'related' };
+        const covered = items.every(item => {
+          const field = fields[item.querySelector('strong')?.textContent];
+          const links = item.querySelectorAll('a.internal-link');
+          if (!field || links.length !== 1 || !item.textContent.trim().endsWith(links[0].textContent)) return false;
+          const href = links[0].dataset.href;
+          const dest = href && this.app.metadataCache.getFirstLinkpathDest(href, file.path);
+          if (!dest || dest.parent !== file.parent) return false;
+          const data = this.app.metadataCache.getFileCache(dest)?.frontmatter;
+          if (!data?.code || data.status === 'cancelled') return false;
+          return [fm[field]].flat().some(ref => ref === data.code || ref === '[[' + href + ']]');
+        });
+        if (covered) list.classList.add('ad-parent-repeat');
+      }
+      if (['project_hub','sub_hub'].includes(fm.ad_type)) {
+        const hubType = fm.ad_type === 'project_hub' ? 'project' : 'coordinator';
+        const color = this.projectColors()[fm.project || file.parent?.name];
+        for (const target of [el, el.closest?.('.ad-project-hub')]) {
+          if (!target) continue;
+          target.dataset.hubType = hubType;
+          if (color) target.style.setProperty('--ad-project-color', color);
+          else target.style.removeProperty('--ad-project-color');
+        }
+        if (fm.ad_type === 'sub_hub') {
+          const headerEl = el.querySelector('.ad-header');
+          if (headerEl && !headerEl.querySelector('.ad-status-control')) {
+            this.mountCardStatusControl(headerEl, file, 'sub_hub', fm.status);
+          }
+        }
+        // Keep the generated Markdown intact as a fallback until the live view is mounted.
+        const heading = el.querySelector('h2[data-heading="直属目录"], h2[data-heading="Direct Children"]');
+        if (el.querySelector('li .ad-hub-role') && !heading) el.classList.add('ad-directory-source');
+        if (heading && !el.querySelector('.ad-live-directory')) {
+          const root = node(el, 'div', 'ad-live-directory');
+          const child = new MarkdownRenderChild(root);
+          const labels = en
+            ? {active:'Active', archived:'Archived', open:'Ready', in_progress:'Running', async:'External',
+              attention:'Needs you', deferred:'Deferred', history:'History', cancelled:'Cancelled'}
+            : {active:'活跃', archived:'已归档', open:'待开始', in_progress:'进行中', async:'外部运行',
+              attention:'待我处理', deferred:'暂缓', history:'历史', cancelled:'已取消'};
+          const expandedByFile = this.directoryExpanded ??= new Map();
+          const expanded = expandedByFile.get(file.path) ?? new Set();
+          expandedByFile.set(file.path, expanded);
+          const openLink = (path, event) => this.app.workspace.openLinkText(path, file.path,
+            event?.ctrlKey || event?.metaKey);
+          let signature, lastState;
+          const refresh = () => {
+            if (!file.parent) return;
+            const notes = [];
+            for (const note of file.parent.children) {
+              if (note.extension !== 'md') continue;
+              const meta = this.app.metadataCache.getFileCache(note)?.frontmatter;
+              if (meta?.code) notes.push({note, meta});
+            }
+            const model = directoryModel(fm, notes, lastState, this.settings.showCancelledTasks, this.settings.retainedCoordinators);
+            const next = JSON.stringify(model);
+            if (next === signature) return;
+            signature = next;
+            renderDirectory(root, model, {expanded, en, labels, openLink});
+          };
+          child.onload = () => {
+            let timer;
+            const schedule = note => {
+              if (note && (note.parent !== file.parent || this.selfWriteGuard?.isSuppressed(note.path))) return;
+              clearTimeout(timer);
+              timer = setTimeout(refresh, 80);
+            };
+            child.register(() => clearTimeout(timer));
+            child.registerEvent(this.app.metadataCache.on('changed', schedule));
+            child.registerEvent(this.app.metadataCache.on('resolved', () => schedule()));
+            child.registerEvent(this.app.vault.on('delete', () => schedule()));
+            child.registerEvent(this.app.vault.on('rename', () => schedule()));
+            this.directoryRefreshers.add(refresh);
+            child.register(() => this.directoryRefreshers.delete(refresh));
+            refresh();
+            let input;
+            child.register(this.subscribe(({workbench}) => {
+              if (!workbench || !file.parent) return;
+              lastState = workbench;
+              const next = JSON.stringify(['current','deferred','history'].map(k =>
+                (workbench[k] || []).filter(t => t.file?.startsWith(file.parent.path + '/'))
+                  .map(t => [t.file, t.group, t.status, t.reason, t.review, t.title])));
+              if (input === next) return;
+              input = next;
+              refresh();
+            }));
+          };
+          ctx.addChild(child);
+        }
+      }
+      const prefix = fm.ad_type === 'sub_hub' && String(fm.code || '').match(/^([a-z][a-z0-9]*-[a-z0-9]+)\./i)?.[1];
+      const walker = el.ownerDocument.createTreeWalker(el, 4);
+      const nodes = [];
+      while (walker.nextNode()) {
+        const text = walker.currentNode;
+        if (!text.parentElement?.closest('.ad-code, .ad-live-directory, .ad-workbench, pre, button, textarea, script, style, .math, [data-ad-copy]') &&
+            /(?:[a-z0-9]-[a-z0-9]|\d\.\d)/i.test(text.data)) nodes.push(text);
+      }
+      for (const text of nodes) {
+        const pattern = /(?<![\w.-])(?:[a-z][a-z0-9]*-[a-z0-9]+(?:\.[a-z0-9]+)*|\d+(?:\.\d+)+)(?![a-z0-9-])/gi;
+        const doc = text.ownerDocument;
+        const fragment = doc.createDocumentFragment();
+        let start = 0;
+        for (const match of text.data.matchAll(pattern)) {
+          const code = match[0];
+          const short = /^\d/.test(code);
+          if (short && (!prefix || text.parentElement.closest('a,code'))) continue;
+          const full = short ? prefix + '.' + code : code;
+          if (!knownCodes().has(full.toLowerCase())) continue;
+          fragment.append(text.data.slice(start, match.index));
+          const chip = doc.createElement('span');
+          chip.className = 'ad-code';
+          chip.textContent = code;
+          chip.dataset.adCopy = full;
+          fragment.append(chip);
+          start = match.index + code.length;
+        }
+        if (start) {
+          fragment.append(text.data.slice(start));
+          text.replaceWith(fragment);
+        }
+      }
+      for (const chip of el.querySelectorAll('.ad-code')) {
+        chip.tabIndex = 0;
+        chip.setAttribute('role', 'button');
+        chip.title = (this.lang === 'en' ? 'Copy ' : '复制 ') + (chip.dataset.adCopy || chip.textContent);
+      }
+    });
+    const copyCode = async event => {
+      if (event.type === 'keydown' && !['Enter', ' '].includes(event.key)) return;
+      const chip = event.target?.closest?.('.ad-code');
+      if (!chip?.closest('.ad-card, .ad-project-hub, .ad-office') || chip.closest('.ad-workbench')) return;
+      const code = chip.dataset.adCopy || chip.textContent.trim();
+      if (!code || (chip.closest('a') && (event.metaKey || event.ctrlKey))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const ok = await writeClipboard(chip.ownerDocument, code);
+      new Notice(ok ? (this.lang === 'en' ? 'Copied ' : '已复制 ') + code : ui(this.lang).localGraph.copyFailed, 1100);
+    };
+    if (typeof document !== 'undefined') for (const type of ['click', 'keydown']) this.registerDomEvent(document, type, copyCode, true);
     this.registerMarkdownCodeBlockProcessor('ad-workbench', (_source, el, context) => {
       context.addChild(new WorkbenchChild(el, this, context.sourcePath));
     });
     this.registerView(AGENTDECK_GRAPH_TYPE, (leaf) => new this.GraphViewClass(leaf, this));
     this.registerView(localGraph.AGENTDECK_LOCAL_GRAPH_TYPE, (leaf) => new LocalGraphView(leaf, this));
     this.registerView(TYPE, (leaf) => new OfficeView(leaf, this));
+    this.installHistoryCommands();
+    if (typeof document !== 'undefined') this.installHistoryFilter();
     this.addCommand({ id: 'open-office', name: ui(this.lang).openOffice, callback: () => this.open() });
     this.addCommand({ id: 'open-agentdeck-graph', name: ui(this.lang).openGraph, callback: () => this.openAgentDeckGraph() });
     this.addCommand({
@@ -924,6 +1297,18 @@ module.exports = class DeckOffice extends Plugin {
       }
     });
     this.addCommand({ id: 'restore-layout', name: ui(this.lang).restoreLayout, callback: () => this.open({ restore:true }) });
+    this.addCommand({
+      id: 'change-card-status',
+      name: ui(this.lang).changeStatusCommand,
+      checkCallback: checking => {
+        const file = this.app.workspace.getActiveFile();
+        const fm = file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+        const adType = fm?.ad_type === 'sub_hub' ? 'sub_hub' : (fm?.task_id && !['project_hub', 'sub_hub'].includes(fm?.ad_type) ? 'task' : '');
+        if (!adType) return false;
+        if (!checking) this.openCardStatusPicker(file, adType, fm?.status);
+        return true;
+      }
+    });
     this.registerDomEvent(window, 'beforeunload', () => {
       this.quitting = true;
     });
@@ -1181,6 +1566,11 @@ module.exports = class DeckOffice extends Plugin {
     if (!Array.isArray(nodes)) return;
     for (const node of nodes) {
       if (!node || typeof node.id !== 'string') continue;
+      if (!isLocal) {
+        const file = this.app.vault.getAbstractFileByPath(node.id);
+        const fm = file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+        node._adHistorical = this.graphLayout.historyKind(fm) !== 'current';
+      }
       if (node._adLabelMode !== (isLocal ? 'local' : 'global')) {
         const kind = this.classifyGraphNode(node.id);
         const label = this.formatShortGraphLabel(node.id, kind, isLocal);
@@ -1254,6 +1644,7 @@ module.exports = class DeckOffice extends Plugin {
               }
             }
           }
+          if (!hovering && node._adHistorical && node.circle?.alpha > 0.66) node.circle.alpha = 0.66;
           const txt = node.text;
           if (!txt) continue;
           if (node._adShortLabel && txt.text !== node._adShortLabel) {
@@ -1280,7 +1671,7 @@ module.exports = class DeckOffice extends Plugin {
     }
   }
   async syncNativeGraphs() {
-    if (this.syncingGraphs) return;
+    if (this.syncingGraphs) { this.scheduleNativeGraphSync(); return; }
     const preset = this.readGraphPreset();
     if (!preset?.global && !preset?.local) return;
     this.syncingGraphs = true;
@@ -1298,10 +1689,13 @@ module.exports = class DeckOffice extends Plugin {
           const emptyColors = !Array.isArray(current.colorGroups) || current.colorGroups.length === 0;
           const versionChanged = Number(this.settings.appliedGraphPresetVersion || 0) !== presetVersion;
           const hashChanged = Boolean(preset.hash && this.settings.appliedGraphPresetHash !== preset.hash);
-          if (emptyColors || versionChanged || hashChanged) {
+          const search = this.graphLayout.graphSearch(current.search ?? preset.global.search,
+            this.graphLayout.historyOptions(this.settings, 'graph'));
+          if (emptyColors || versionChanged || hashChanged || search !== current.search) {
             const nextGlobal = emptyColors || versionChanged
               ? { ...current, ...preset.global }
-              : { ...current, colorGroups: preset.global.colorGroups };
+              : hashChanged ? { ...current, colorGroups: preset.global.colorGroups } : { ...current };
+            nextGlobal.search = search;
             instance.options = nextGlobal;
             if (typeof instance.saveOptions === 'function') instance.saveOptions();
             for (const leaf of this.app.workspace.getLeavesOfType('graph')) {
@@ -1347,11 +1741,14 @@ module.exports = class DeckOffice extends Plugin {
           const knownVersion = Number(knownToken.split(':')[0] || 0);
           const versionChanged = knownVersion !== presetVersion;
           const tokenChanged = Boolean(preset.hash && knownToken !== localToken);
-          if (emptyColors || versionChanged || tokenChanged) {
+          const search = this.graphLayout.graphSearch(opts.search ?? preset.local.search,
+            this.graphLayout.historyOptions(this.settings, 'local'));
+          if (emptyColors || versionChanged || tokenChanged || search !== opts.search) {
             const nextLocal = emptyColors || versionChanged || !knownToken
               ? { ...opts, ...preset.local }
-              : { ...opts, colorGroups: preset.local.colorGroups };
+              : tokenChanged ? { ...opts, colorGroups: preset.local.colorGroups } : { ...opts };
             try {
+              nextLocal.search = search;
               await leaf.setViewState({
                 ...vs,
                 active: this.app.workspace.activeLeaf === leaf,
@@ -1632,7 +2029,8 @@ module.exports = class DeckOffice extends Plugin {
     for (const c of alerts.stagedCommands || []) {
       if (this.seenAlertIds.has(c.id)) continue;
       this.seenAlertIds.add(c.id);
-      notifyItem(ui(this.lang).stagedCommand, `${c.purpose}：${c.command}`, c.copyCmd);
+      // In-progress agent work stages commands for tracking. Only a handoff asks for takeover.
+      if (c.notify) notifyItem(ui(this.lang).stagedCommand, c.purpose);
     }
   }
   readerError(message) {
@@ -1669,10 +2067,240 @@ module.exports = class DeckOffice extends Plugin {
     w.terminate();
     this.workers.delete(w);
   }
+  async toggleCoordinatorRetention(id) {
+    const previous = this.settings.retainedCoordinators;
+    const retained = new Set(previous);
+    const enabled = !retained.delete(id);
+    if (enabled) retained.add(id);
+    this.settings.retainedCoordinators = [...retained];
+    try {
+      await this.saveData(this.settings);
+    } catch (error) {
+      this.settings.retainedCoordinators = previous;
+      throw error;
+    }
+    this.directoryRefreshers?.forEach(refresh => refresh());
+    return enabled;
+  }
+  installHistoryCommands() {
+    this.addCommand({
+      id: 'toggle-coordinator-retention',
+      name: this.lang === 'en' ? 'Toggle keeping this coordinator in the directory' : '切换当前统筹卡在直属目录中常驻',
+      checkCallback: checking => {
+        const file = this.app.workspace.getActiveFile();
+        const meta = file && this.app.metadataCache.getFileCache(file)?.frontmatter;
+        if (meta?.ad_type !== 'sub_hub') return false;
+        if (!checking) {
+          this.toggleCoordinatorRetention(meta.task_id || file.path).then(enabled => {
+            const en = this.lang === 'en';
+            new Notice(enabled ? (en ? 'Coordinator kept visible' : '已设为常驻统筹')
+              : (en ? 'Automatic grouping restored' : '已恢复自动分组'));
+          }).catch(() => new Notice(this.lang === 'en' ? 'Could not save preference' : '未能保存常驻设置'));
+        }
+        return true;
+      },
+    });
+    const toggles = [
+      ['showGraphHistory', 'graph', '显示或隐藏全局图谱历史任务', 'Toggle global graph history'],
+      ['showExplorerHistory', 'explorer', '显示或隐藏文件树历史任务', 'Toggle file explorer history'],
+      ['showCancelledTasks', 'cancelled', '显示或隐藏已取消任务', 'Toggle cancelled tasks'],
+    ];
+    for (const [key, surface, zh, en] of toggles) {
+      this.addCommand({
+        id: 'toggle-task-history-' + surface,
+        name: this.lang === 'en' ? en : zh,
+        callback: async () => {
+          const previous = this.settings[key];
+          this.settings[key] = surface === 'cancelled' ? previous !== true : previous === false;
+          try {
+            await this.saveData(this.settings);
+          } catch (error) {
+            this.settings[key] = previous;
+            throw error;
+          }
+          if (surface === 'cancelled') this.directoryRefreshers?.forEach(refresh => refresh());
+          if (surface !== 'graph') this.refreshExplorerHistory?.();
+          if (surface === 'explorer') return;
+          const types = surface === 'graph' ? [AGENTDECK_GRAPH_TYPE] : [AGENTDECK_GRAPH_TYPE, LOCAL_GRAPH_TYPE];
+          for (const type of types) {
+            for (const leaf of this.app.workspace.getLeavesOfType(type)) leaf.view.scheduleRefresh?.();
+          }
+          await this.syncNativeGraphs();
+        },
+      });
+    }
+  }
+  installHistoryFilter() {
+    // Explorer rows are virtualized. Filter paths without moving the notes.
+    const historyStyle = document.head.appendChild(document.createElement('style'));
+    this.register(() => historyStyle.remove());
+    const refreshHistory = () => {
+      const rules = [];
+      const options = this.graphLayout.historyOptions(this.settings, 'explorer');
+      if (!options.showHistory || !options.showCancelled) {
+        for (const file of this.app.vault.getMarkdownFiles()) {
+          const fm = this.app.metadataCache.getFileCache(file)?.frontmatter;
+          if (fm?.task_id && this.graphLayout.hiddenByHistory(fm, options)) {
+            rules.push('.workspace-leaf-content[data-type="file-explorer"] .nav-file:has(> .nav-file-title[data-path="' +
+              CSS.escape(file.path) + '"]) { display:none }');
+          }
+        }
+      }
+      historyStyle.textContent = rules.join('\n');
+    };
+    let historyTimer;
+    const scheduleHistory = (note) => {
+      if (note && this.selfWriteGuard?.isSuppressed(note.path)) return;
+      clearTimeout(historyTimer);
+      historyTimer = setTimeout(refreshHistory, 300);
+    };
+    this.register(() => clearTimeout(historyTimer));
+    this.registerEvent(this.app.metadataCache.on('changed', scheduleHistory));
+    this.registerEvent(this.app.metadataCache.on('resolved', scheduleHistory));
+    this.registerEvent(this.app.vault.on('rename', scheduleHistory));
+    this.registerEvent(this.app.vault.on('delete', scheduleHistory));
+    this.app.workspace.onLayoutReady(scheduleHistory);
+    this.refreshExplorerHistory = refreshHistory;
+  }
+  vaultRoot() {
+    return this.root;
+  }
+  scheduleRefreshAll(delayMs = 150) {
+    if (this.dead || this.quitting) return;
+    clearTimeout(this.manualRefreshTimer);
+    this.manualRefreshTimer = setTimeout(() => {
+      this.manualRefreshTimer = null;
+      if (this.dead || this.quitting) return;
+      this.worker?.postMessage({ type: 'refreshSnapshot' });
+      this.directoryRefreshers?.forEach(refresh => refresh());
+      this.refreshExplorerHistory?.();
+      this.scheduleNativeGraphSync(0);
+    }, delayMs);
+  }
+  async changeCardStatus(fileOrPath, targetStatus, options = {}) {
+    if (!this.cardActions) return null;
+    const rawPath = typeof fileOrPath === 'string' ? fileOrPath : fileOrPath?.path;
+    const relPath = String(rawPath || '').replace(/\\/g, '/');
+    const file = typeof fileOrPath === 'string'
+      ? this.app.vault.getAbstractFileByPath(relPath)
+      : fileOrPath;
+    if (!file) {
+      new Notice(ui(this.lang).noteMoved);
+      return null;
+    }
+    if (this.selfWriteGuard?.isInFlight(relPath)) return null;
+    this.selfWriteGuard?.begin(relPath);
+    try {
+      const result = await this.cardActions.transitionCardFile({
+        vaultRoot: this.vaultRoot(),
+        relativePath: relPath,
+        targetStatus,
+        actor: 'human',
+        reason: options.reason || '',
+        lang: this.lang,
+        readText: () => this.app.vault.read(file),
+        writeText: (next) => this.app.vault.modify(file, next),
+      });
+      if (!result.changed) return result;
+      new Notice(format(ui(this.lang).statusUpdated, { old: result.oldStatus, next: result.newStatus }), 3000);
+      if (Array.isArray(result.staleChunks) && result.staleChunks.length > 0) {
+        const items = result.staleChunks.map(c => '• ' + (c.title || c.id) + ' (' + c.id + ')').join('\n');
+        new Notice(format(ui(this.lang).staleChunksWarn, { items }), 10000);
+      }
+      this.scheduleRefreshAll(150);
+      return result;
+    } catch (error) {
+      new Notice(format(ui(this.lang).statusFailed, { error: error?.message || String(error) }), 5000);
+      throw error;
+    } finally {
+      this.selfWriteGuard?.end(relPath);
+    }
+  }
+  mountCardStatusControl(container, file, adType, rawStatus) {
+    if (!this.cardActions || !container?.ownerDocument) return;
+    const options = this.cardActions.statusOptionsForCard(adType, this.lang);
+    if (!options.length) return;
+    const doc = container.ownerDocument;
+    const current = String(rawStatus || (adType === 'sub_hub' ? 'active' : 'open')).trim().toLowerCase();
+    const wrap = doc.createElement('span');
+    wrap.className = 'ad-status-control';
+    const select = doc.createElement('select');
+    select.className = 'ad-status-select' + (adType === 'sub_hub' ? ' ad-hub-status-select' : '');
+    select.setAttribute('aria-label', ui(this.lang).statusSelectAria);
+    for (const opt of options) {
+      const optionEl = doc.createElement('option');
+      optionEl.value = opt.value;
+      optionEl.textContent = opt.label;
+      if (opt.value === current) optionEl.selected = true;
+      select.appendChild(optionEl);
+    }
+    if ([...select.options].some(o => o.value === current)) select.value = current;
+    let activeValue = select.value;
+    select.addEventListener('click', (event) => event.stopPropagation());
+    select.addEventListener('change', async () => {
+      const next = select.value;
+      select.disabled = true;
+      try {
+        const res = await this.changeCardStatus(file, next);
+        if (res?.changed) activeValue = res.newStatus;
+        else select.value = activeValue;
+      } catch {
+        select.value = activeValue;
+      } finally {
+        select.disabled = false;
+      }
+    });
+    wrap.appendChild(select);
+    if (adType === 'task' && activeValue === 'completed') {
+      const closeBtn = doc.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'ad-status-quick-close';
+      closeBtn.textContent = ui(this.lang).quickCloseLabel;
+      closeBtn.title = ui(this.lang).quickCloseTitle;
+      closeBtn.addEventListener('click', async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeBtn.disabled = true;
+        select.disabled = true;
+        try {
+          await this.changeCardStatus(file, 'closed');
+        } catch {
+          closeBtn.disabled = false;
+          select.disabled = false;
+        }
+      });
+      wrap.appendChild(closeBtn);
+    }
+    container.appendChild(wrap);
+  }
+  openCardStatusPicker(file, adType, rawStatus) {
+    if (!this.cardActions) return;
+    const options = this.cardActions.statusOptionsForCard(adType, this.lang);
+    if (!options.length) return;
+    if (!obsidian.FuzzySuggestModal) {
+      const next = adType === 'sub_hub'
+        ? (String(rawStatus || 'active').toLowerCase() === 'archived' ? 'active' : 'archived')
+        : (String(rawStatus || '').toLowerCase() === 'completed' ? 'closed' : null);
+      if (next) this.changeCardStatus(file, next).catch(() => {});
+      return;
+    }
+    const plugin = this;
+    class StatusPickerModal extends StatusPickerBase {
+      constructor(app) {
+        super(app);
+        this.setPlaceholder(ui(plugin.lang).statusPickerPlaceholder);
+      }
+      getItems() { return options; }
+      getItemText(item) { return `${item.label} (${item.value})`; }
+      onChooseItem(item) { plugin.changeCardStatus(file, item.value).catch(() => {}); }
+    }
+    new StatusPickerModal(this.app).open();
+  }
   onunload() {
     this.dead = true;
     clearTimeout(this.closeTimer);
     clearTimeout(this.graphSyncTimer);
+    clearTimeout(this.manualRefreshTimer);
     for (const cleanup of this.graphTickerCleanups || []) cleanup();
     this.graphTickerCleanups = [];
     this.listeners?.clear();

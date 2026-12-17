@@ -145,7 +145,9 @@ function validateTemplate(
   name: "run" | "resume",
   args: string[],
 ): void {
-  const joined = args.join("\n");
+  // Windows sandbox/profile paths can include a braced UUID. It is a
+  // literal directory component, not a substitution in the adapter contract.
+  const joined = args.join("\n").replace(/(^|[\\/.])\{[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\}(?=[\\/])/gim, "$1");
   const placeholders = [...joined.matchAll(/\{([^}]+)\}/g)].map(
     (match) => match[1],
   );
@@ -251,7 +253,20 @@ export function buildAgentCommand(
   options?: AgentCommandOptions,
 ): AgentCommand {
   const adapter = getAgentAdapter(agent, registry);
-  const template = sessionId ? adapter.resume.args : adapter.run.args;
+  let template = sessionId ? adapter.resume.args : adapter.run.args;
+  // Preserve the configured non-Git workspace policy on Codex exec resume.
+  if (sessionId && agent === "codex" && template[0] === "exec" && template.includes("resume") &&
+      adapter.run.args.includes("--skip-git-repo-check") && !template.includes("--skip-git-repo-check")) {
+    const at = template.indexOf("resume") + 1;
+    template = [...template.slice(0, at), "--skip-git-repo-check", ...template.slice(at)];
+  }
+  // A tier may be display-only on legacy adapters with no model transport.
+  // validateModelOverride already refuses explicit model IDs for those adapters.
+  if (model?.model && adapter.modelFlags?.model && !adapter.modelEnv?.model && (
+      template.filter(x => x === "{modelArgs}").length !== 1 ||
+      !adapter.modelFlags?.model?.some(x => x.includes("{value}")))) {
+    throw new Error("Adapter cannot pass the requested model on " + (sessionId ? "resume" : "start"));
+  }
   const permission = options?.permission ?? "read-only";
   const usesPermissionSlot = template.includes("{permissionArgs}");
   const hasWriteScope = scope && (!usesPermissionSlot || permission !== "read-only");

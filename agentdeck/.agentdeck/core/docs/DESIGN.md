@@ -1,3 +1,5 @@
+> Historical design notes. Use the root README and current guides for setup and support.
+
 # Deck Core — Design
 
 > Status: **draft; Phases 0–6 implemented; Phase 7 code complete (publishing is the owner's step)**. This file is the source of truth for what we're building and why; update it when a decision changes.
