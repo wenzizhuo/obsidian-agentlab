@@ -1,0 +1,37 @@
+{
+  "name": "agentdesk",
+  "version": "0.1.0",
+  "description": "AgentDesk v2: dual-repo task & context relay system (Core, CLI, Stateless Remote MCP, Thin Obsidian Plugin).",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "desk": "./bin/desk.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:core": "tsc -p tsconfig.build.json",
+    "build:plugin": "node scripts/build-plugin.mjs",
+    "build": "npm run build:core && npm run build:plugin",
+    "test": "node scripts/run-tests.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.1",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "obsidian": "^1.8.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.3"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wenzizhuo/obsidian-agentlab.git",
+    "directory": "agentdesk"
+  },
+  "homepage": "https://github.com/wenzizhuo/obsidian-agentlab/tree/main/agentdesk"
+}

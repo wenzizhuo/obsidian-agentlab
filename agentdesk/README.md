@@ -1,43 +1,58 @@
-# AgentDesk v2 (Placeholder)
+# AgentDesk v2
 
-[English](#english) · [简体中文](#简体中文)
+[简体中文](README_zh.md) · [Agent skill](templates/SKILL.md) · [AgentLab](../README.md)
 
-This directory is a placeholder for **AgentDesk v2**, the lightweight successor to AgentDeck v1. No v2 source code is published yet; the source code will be migrated here after the current v2 milestone wrap-up.
+AgentDesk keeps an agent’s work in local task cards. Each card has a goal, a current conclusion, a progress log and a short handoff for the next session. The CLI and MCP tools share the same TypeScript core as the desktop Obsidian plugin. The interface is in Chinese.
 
-## English
+![Two fictional projects in the Obsidian workbench](assets/workbench.jpg)
 
-### Positioning
+## Quick start
 
-AgentDesk v2 keeps the task-card and Obsidian workflow of v1 while removing the multi-runtime stack that made v1 expensive to maintain.
+Use Node.js 24+ and a fresh data directory outside the repository. The CLI works without Obsidian or a server.
 
-### Key architectural trade-offs vs. v1
+```sh
+git clone https://github.com/wenzizhuo/obsidian-agentlab.git
+cd obsidian-agentlab/agentdesk
+npm ci
+npm run build
+node bin/desk.mjs init --home ../../agentdesk-data
+node bin/desk.mjs overview --home ../../agentdesk-data
+```
 
-- **Pure TypeScript**: one runtime instead of combining Node.js, Python, SQLite, plugin code, and hooks.
-- **Physical separation of code repo and data repo**: task data lives outside the code repository.
-- **Immutable 8-character card IDs with JSON as SSoT**: cards are plain JSON; Markdown is deterministically compiled from JSON rather than edited as the source of truth.
-- **Five core interfaces**: `overview`, `read_card`, `upsert_card`, `append_record`, and `context_io`.
-- **Stateless OAuth2 Remote MCP**: remote access without SQLite-backed local state.
-- **Thin in-process Obsidian plugin**: the plugin stays a small renderer over the core data contracts.
+Try a handoff. Use the code returned by the first command if the workspace already has tasks.
 
-### Migration plan
+```sh
+node bin/desk.mjs upsert --home ../../agentdesk-data --parent ad-misc --kind task --title "Check riverside route"
+node bin/desk.mjs append ad-misc.1 --home ../../agentdesk-data --status review --summary "Checked three routes" --conclusion "Confirm weekend hours"
+node bin/desk.mjs read ad-misc.1 --home ../../agentdesk-data
+```
 
-AgentDesk v2 is under active development. Its source code will be migrated into this directory after the current v2 milestone wrap-up. Until then, use the frozen [AgentDeck v1](../agentdeck/README.md).
+`init` creates a default hub (`ad-misc`). Store the absolute data path in `AGENTDESK_HOME` or merge [this example](templates/machine.example.json) into `~/.agentdesk.json` to omit `--home`. The CLI flag takes priority. For `init`, pass a path explicitly to avoid initializing the working directory.
 
-## 简体中文
+## Obsidian desktop
 
-### 定位
+1. Open the generated `agentdesk-data/vault` folder as a vault. Keep it next to `.desk`.
+2. Copy `main.js`, `manifest.json` and `styles.css` from `dist/plugin/` or the matching plugin ZIP into `vault/.obsidian/plugins/agentdesk/`. The ZIP contains the plugin only. Initialize the data directory first.
+3. Enable AgentDesk under Community plugins and open `工作台.md` in reading view. No CSS snippets are required.
 
-本目录是 **AgentDesk v2** 的占位说明。AgentDesk v2 是 AgentDeck v1 的轻量级后继版本，目前尚未在此发布源码；待当前 v2 里程碑收尾后，源码将迁移至此目录。
+![Reviewing a route and reading earlier records](assets/card.jpg)
 
-### 相对 v1 的关键架构取舍
+The files in `.desk/cards/<id>.json` are authoritative. Markdown views are regenerated. Make changes through the plugin, CLI or MCP. Back up the data directory separately.
 
-- **纯 TypeScript**：仅保留一种运行时，不再混用 Node.js、Python、SQLite、插件代码与 hooks。
-- **代码仓库与数据仓库物理分离**：任务数据与代码仓库分开存放。
-- **不可变 8 位卡片 ID + JSON 唯一真源**：卡片以纯 JSON 存储，Markdown 由 JSON 确定性编译生成，而非作为唯一真源直接编辑。
-- **5 个核心接口**：`overview`、`read_card`、`upsert_card`、`append_record`、`context_io`。
-- **无状态 OAuth2 Remote MCP**：远程访问不依赖本地 SQLite 状态。
-- **薄层进程内 Obsidian 插件**：插件仅作为核心数据契约之上的轻量呈现层。
+## Bring your own agent
 
-### 迁移计划
+> Read this README and templates/SKILL.md. Check my OS, client and local paths. Set up a separate data directory, verify a sample card, and adapt the instructions to my agent. Preserve existing settings and ask before enabling external providers or remote access.
 
-AgentDesk v2 正在积极开发中，源码将在当前 v2 里程碑收尾后迁移至本目录。在此之前，请使用已冻结的 [AgentDeck v1](../agentdeck/README_zh.md)。
+Hubs organize tasks. Task states are `open`, `doing`, `running`, `review`, `paused`, `done` and `dropped`. See [workflow](templates/AGENTS.md) and [delegation](templates/dispatch-policy.md).
+
+### Optional integrations
+
+- **MCP** — With a data directory configured, set a private `AGENTDESK_MCP_TOKEN` in the service environment and run `node bin/desk.mjs mcp`. Use the bearer token with `http://127.0.0.1:3848/mcp`. The six tools are `overview`, `read_card`, `upsert_card`, `append_record`, `context_io`, `search_history`. Keep the local control file private.
+- **Search** — BM25 works locally. A compatible ToolHub provider can be enabled with `pythonPath` and `toolHubScript` in the machine config. The [adapter](src/core/librarian-provider.ts) requests 512-dimensional embeddings and reranking. The plugin uses local MCP for hybrid search. Only enable trusted providers because they receive search text and task excerpts.
+- **Quota** — Hidden by default. `quotaCommand` is an array of executable and arguments, run without a shell by MCP. Its stdout must contain JSON with `checked_at`, `pools` and `summary`. See [types](src/mcp/quota.ts). `quotaHiddenPools` lists pool IDs to hide. Restart MCP and reload the plugin after changes. Provider programs are separate.
+
+## Checks
+
+Run `npm run typecheck`, `npm run build` and `npm test`. Tested on Windows with Node 24 and Obsidian desktop using fictional data.
+
+[MIT](../LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

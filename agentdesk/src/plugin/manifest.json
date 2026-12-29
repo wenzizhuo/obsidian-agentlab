@@ -1,0 +1,10 @@
+{
+  "id": "agentdesk",
+  "name": "AgentDesk",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "AgentDesk v2 workbench, two-level hub directory, and in-process Core card controls.",
+  "author": "AgentDesk",
+  "isDesktopOnly": true,
+  "authorUrl": "https://github.com/wenzizhuo/obsidian-agentlab"
+}

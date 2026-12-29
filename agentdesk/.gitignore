@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tmp
+.DS_Store
+.env*
+node-compile-cache/
+
+.desk/
+vault/
+.agentdesk*.json
+*.bak
+*.log
+*.pem
+*.key
